@@ -122,7 +122,7 @@ Usage: /gentle:tts [speak|pause|resume|stop|voice|install|status|help]
   resume  resume the paused playback
   stop    stop the current playback
   voice   choose the voice used for each language
-  install download the offline runtime and the chosen voice
+  install download the offline runtime and the configured voices
   status  show backend, voice, install state and audio output
   help    show this help
 ```
@@ -135,7 +135,7 @@ Usage: /gentle:tts [speak|pause|resume|stop|voice|install|status|help]
 | `/gentle:tts resume` | Continues a paused player | `Resumed.` or `Playback is not paused.` |
 | `/gentle:tts stop` | Kills the player, drops the queue and cancels the synthesizer | `Stopped.` or `Nothing is being read.` |
 | `/gentle:tts voice` | Asks for a language, then for a voice of that language, and writes the choice to `settings.json`. `System voice (no download)` switches `backend` to `system` | `Voice for "<lang>" set to <id>.` / `Using the system voice for every language.` |
-| `/gentle:tts install` | Confirms language, voice, model size and the Python package, then installs the runtime and downloads the voice | `Ready with <id>: runtime installed, voice downloaded.`, `Install failed: <detail>`, or `No pinned offline voice for language "<lang>".` when the language has no catalog voice |
+| `/gentle:tts install` | Confirms the voices, their model sizes and the Python package, then installs the runtime and downloads every target voice: one per language with a configured voice, or the fallback language default when nothing is configured | `Ready (<runtime>). Voices: <id>: downloaded, <id2>: already present.`, `Install failed: <detail>`, or the note that no pinned offline voice exists for a target language |
 | `/gentle:tts status` | Backend, language (with the detected language when it is `auto`), voice, runtime installed, voice installed, audio player, playback state, data directory, and the audio note if any | The multi-line status block |
 | `/gentle:tts help` | Prints the usage text | Usage |
 | anything else | Falls back to the usage text | Usage, as a warning |
@@ -195,7 +195,7 @@ File: `<TTS home>/settings.json`. Schema identifier: `gentle-shell-tts.settings/
 | `schema` | string | `"gentle-shell-tts.settings/v1"` | Version marker; rewritten on every write |
 | `backend` | `"piper"` \| `"system"` | `"piper"` | `piper`: offline neural voices. `system`: the OS voice (`say` on macOS, `spd-say` on Linux). Any other value falls back to `piper` |
 | `language` | string | `"auto"` | Language to read with. `"auto"` detects the language of the text (stopword and diacritic scoring, threshold 0.4); any other value pins the language, e.g. `"es"` |
-| `fallbackLanguage` | string | `"es"` | Language used when detection is `auto` and not confident enough. Also the language whose voice `install` prepares while `language` is `auto` |
+| `fallbackLanguage` | string | `"es"` | Language used when detection is `auto` and not confident enough. `install` prepares the voice of every language present in `voices`, and this language default only when `voices` is empty |
 | `voices` | object (language → catalog voice id) | `{}` | Pins a voice per language, e.g. `{"es": "es_ES-davefx-medium"}`. Empty means "use the catalog default". An id whose catalog entry has a different language is ignored |
 | `lengthScale` | number 0.5–2 | `1` | Piper speed: below 1 is faster, above 1 is slower. Out-of-range or non-numeric values fall back to `1` |
 | `maxChars` | number 200–40000 | `6000` | Upper bound on the characters read. Text beyond it is dropped, cut at a sentence boundary when possible. Out-of-range values fall back to `6000` |
