@@ -474,6 +474,33 @@ test("chunkChars bounds what each worker request carries", async () => {
   }
 });
 
+test("a stop whose worker cancel times out still reports the stopped outcome", { timeout: 3000 }, async () => {
+  // A real worker whose child never answers: only its cancel timeout settles the
+  // pull the stopped run was waiting on, and that pull fails with an error.
+  const worker = new PiperWorker({
+    scriptPath: "/pkg/scripts/tts-worker.py",
+    pythonPath: "/venv/bin/python",
+    env: {},
+    spawn: silentChild,
+    cancelTimeoutMs: 20,
+  });
+  const { directory, spawned, controller } = fixture({ worker });
+
+  try {
+    const playback = controller.speak("Una. Dos.", settings);
+    await tick(10);
+    assert.equal(controller.stop().ok, true);
+    const outcome = await playback;
+
+    assert.equal(outcome.ok, true, "a stop is not a playback failure");
+    assert.equal(outcome.message, "Stopped.");
+    assert.equal(spawned.length, 0, "the timed-out cancel must not be reported as playback");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("split pieces play in the order they were synthesized", async () => {
   const { directory, worker, spawned, controller } = fixture();
   const pieces = piecesOf(UNPUNCTUATED, 60);
@@ -507,7 +534,12 @@ test("synthesis keeps running while the current piece plays", { timeout: 5000 },
   const { directory, spawned, controller } = fixture({ holdPlayback: true, worker });
   try {
     const playback = controller.speak("Uno. Dos. Tres.", { ...settings, lookahead: 1 });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Wait for the condition instead of a fixed delay: scheduling jitter must not
+    // decide whether this property holds.
+    const deadline = Date.now() + 3000;
+    while (worker.requests.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
     assert.equal(worker.requests.length >= 2, true, "the second piece must be synthesized while the first plays");
     assert.equal(spawned.length, 1, "the piece playing is the only one that may have started");
     controller.stop();

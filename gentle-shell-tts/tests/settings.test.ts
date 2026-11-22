@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
 import { DEFAULT_SETTINGS, parseSettings, readSettings, writeSettings } from "../lib/settings.ts";
@@ -69,6 +69,15 @@ test("the TTS home follows the isolated override first", () => {
   const paths = ttsPaths("/home/user/tts", "/pkg/scripts/tts-worker.py");
   assert.equal(paths.settings, "/home/user/tts/settings.json");
   assert.equal(paths.workerScript, "/pkg/scripts/tts-worker.py");
+});
+
+test("an empty config-home variable falls through to the next candidate", () => {
+  const fallback = join(homedir(), ".pi", "gentle-ai", "tts");
+
+  assert.equal(resolveTtsHome({ GENTLE_PI_CONFIG_HOME: "", PI_CODING_AGENT_DIR: "/opt/config" }), "/opt/config/tts");
+  assert.equal(resolveTtsHome({ GENTLE_PI_CONFIG_HOME: "  ", PI_CODING_AGENT_DIR: "/opt/config" }), "/opt/config/tts");
+  assert.equal(resolveTtsHome({ GENTLE_PI_CONFIG_HOME: "", PI_CODING_AGENT_DIR: " " }), fallback);
+  assert.equal(resolveTtsHome({ GENTLE_TTS_HOME: " " }), fallback);
 });
 
 test("every catalog voice is pinned by digest and size", () => {

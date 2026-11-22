@@ -4,11 +4,11 @@ import assert from "node:assert/strict";
 
 import { SpeechPlayer, type ChildHandle, type Track } from "../lib/player.ts";
 
-type Behavior = { exitCode?: number | null; hold?: boolean };
+type Behavior = { exitCode?: number | null; signal?: string; hold?: boolean };
 
 class FakeChild implements ChildHandle {
   readonly signals: string[] = [];
-  private listeners = new Map<string, Array<(value?: unknown) => void>>();
+  private listeners = new Map<string, Array<(value?: unknown, signal?: unknown) => void>>();
 
   kill(signal?: NodeJS.Signals): boolean {
     this.signals.push(signal ?? "SIGTERM");
@@ -23,8 +23,8 @@ class FakeChild implements ChildHandle {
     return this;
   }
 
-  emit(event: "exit" | "error", value?: unknown): void {
-    for (const listener of this.listeners.get(event) ?? []) listener(value);
+  emit(event: "exit" | "error", value?: unknown, signal?: string): void {
+    for (const listener of this.listeners.get(event) ?? []) listener(value, signal);
   }
 }
 
@@ -42,7 +42,7 @@ function makePlayer(behaviors: Behavior[]) {
       children.push(child);
       spawns.push(args);
       if (behavior.hold !== true) {
-        setTimeout(() => child.emit("exit", behavior.exitCode ?? 0), 0);
+        setTimeout(() => child.emit("exit", behavior.exitCode === undefined ? 0 : behavior.exitCode, behavior.signal), 0);
       }
       return child;
     },
@@ -149,6 +149,25 @@ test("a failing player surfaces the error and stops the queue", async () => {
 
   assert.equal(result.played, 1);
   assert.equal(result.error, "pw-play exited with code 2");
+});
+
+test("a player killed by a signal fails the read unless stop killed it", async () => {
+  const outOfMemory = makePlayer([{ exitCode: null, signal: "SIGKILL" }]);
+  const killed = await outOfMemory.player.play(files("a.wav", "b.wav"));
+
+  assert.equal(killed.stopped, false);
+  assert.equal(killed.error, "pw-play was terminated by SIGKILL", "a killed player must not read as a success");
+  assert.equal(killed.played, 1, "a killed player must end the queue");
+
+  const anonymous = makePlayer([{ exitCode: null }]);
+  assert.equal((await anonymous.player.play(files("a.wav"))).error, "pw-play was terminated by a signal");
+
+  const stopped = makePlayer([{ hold: true }]);
+  const playback = stopped.player.play(files("a.wav", "b.wav"));
+  await settle();
+  stopped.player.stop();
+
+  assert.deepEqual(await playback, { played: 1, stopped: true }, "a stop that kills the player is still a stop");
 });
 
 /* --------------------------------------------------- source ownership (I3) */

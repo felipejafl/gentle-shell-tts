@@ -32,7 +32,7 @@ export type ChildHandle = {
     on?(event: "error", listener: (error: Error) => void): unknown;
   } | null;
   kill(signal?: NodeJS.Signals): boolean;
-  once(event: "exit" | "error", listener: (value?: unknown) => void): unknown;
+  once(event: "exit" | "error", listener: (value?: unknown, signal?: unknown) => void): unknown;
 };
 
 export type SpawnPlayback = (
@@ -210,12 +210,12 @@ export class SpeechPlayer {
   ): Promise<{ kind: "ok" } | { kind: "stopped" } | { kind: "error"; message: string }> {
     const { spawnPlayback, player, env } = this.deps;
 
-    const exit = await new Promise<{ code: number | null; error?: string }>((resolve) => {
+    const exit = await new Promise<{ code: number | null; signal: string | null; error?: string }>((resolve) => {
       let settled = false;
-      const finish = (code: number | null, failed?: string): void => {
+      const finish = (code: number | null, failed?: string, signal: string | null = null): void => {
         if (settled) return;
         settled = true;
-        resolve({ code, error: failed });
+        resolve({ code, signal, error: failed });
       };
 
       let child: ChildHandle;
@@ -229,7 +229,9 @@ export class SpeechPlayer {
       this.child = child;
       this.setState("speaking");
 
-      child.once("exit", (code) => finish(typeof code === "number" ? code : null));
+      child.once("exit", (code, signal) =>
+        finish(typeof code === "number" ? code : null, undefined, typeof signal === "string" ? signal : null),
+      );
       child.once("error", (value) =>
         finish(null, value instanceof Error ? value.message : String(value)),
       );
@@ -257,7 +259,15 @@ export class SpeechPlayer {
 
     if (this.cancelled) return { kind: "stopped" };
     if (exit.error !== undefined) return { kind: "error", message: exit.error };
-    if (exit.code !== 0 && exit.code !== null) {
+    // No exit code and no stop: a signal (an OOM kill, another process) ended the
+    // player, so reporting a finished read would hide a real failure.
+    if (exit.code === null) {
+      return {
+        kind: "error",
+        message: `${this.deps.player.command} was terminated by ${exit.signal ?? "a signal"}`,
+      };
+    }
+    if (exit.code !== 0) {
       return { kind: "error", message: `${this.deps.player.command} exited with code ${exit.code}` };
     }
     return { kind: "ok" };

@@ -407,6 +407,12 @@ export class TtsController {
     try {
       const result = await player.play(this.tracks(run, audio), settings.lookahead);
 
+      // A stop that lands while the worker's cancel times out carries both
+      // flags: the user asked to stop, so that is what is reported. A disposed
+      // session keeps reporting what ended the run, as it did before.
+      if (result.stopped && !this.disposed) {
+        return this.stoppedOutcome(language, voice.id, result.played);
+      }
       if (result.error !== undefined) {
         return {
           ok: false,
@@ -417,7 +423,6 @@ export class TtsController {
         };
       }
       if (this.disposed) return this.closedOutcome(language, voice.id);
-      if (result.stopped) return this.stoppedOutcome(language, voice.id, result.played);
       return {
         ok: true,
         message: `Read ${result.played} sentence(s) with ${voice.id}${plan.note !== undefined ? ` (${plan.note})` : ""}.`,

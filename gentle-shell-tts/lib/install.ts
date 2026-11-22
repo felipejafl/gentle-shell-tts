@@ -179,6 +179,20 @@ function runVenvExecutable(
   return run(executable, args, options);
 }
 
+/** True when the virtual environment really works: it runs and pip is importable. */
+async function isVenvUsable(paths: TtsPaths, run: RunFn, stat: StatFn): Promise<boolean> {
+  if (stat(paths.venvPython) === null) return false;
+  assertTrustedExecutable(paths, paths.venvPython, "an interpreter", stat);
+  return run(paths.venvPython, ["-I", "-c", "import pip"], { cwd: paths.home })
+    .then((result) => result.code === 0)
+    .catch(() => false);
+}
+
+/** Drop `<tts home>/venv`, the only directory this can ever remove. */
+function removeVenv(paths: TtsPaths): void {
+  rmSync(join(paths.home, "venv"), { recursive: true, force: true });
+}
+
 /** Create the virtual environment and install the pinned Piper version. */
 export async function installRuntime(deps: InstallDeps): Promise<void> {
   const run = deps.run ?? runCommand;
@@ -194,6 +208,17 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
     );
   }
 
+  // A `python3 -m venv` that failed halfway (no python3-venv, a full disk) leaves
+  // an interpreter that later runs mistake for installed and then fail at pip for
+  // ever: remove it and say why, so the next attempt recreates it.
+  if (existsSync(deps.paths.venvPython) && !(await isVenvUsable(deps.paths, run, stat))) {
+    const venvDir = join(deps.paths.home, "venv");
+    removeVenv(deps.paths);
+    throw new Error(
+      `the Python environment in ${venvDir} is not usable (its interpreter or pip is broken); it was removed, run the install again`,
+    );
+  }
+
   if (!existsSync(deps.paths.venvPython)) {
     progress(`Creating Python environment in ${join(deps.paths.home, "venv")}`);
     const created = await run(python, ["-I", "-m", "venv", join(deps.paths.home, "venv")], {
@@ -201,6 +226,7 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
       onLine: (line) => progress(line),
     });
     if (created.code !== 0) {
+      removeVenv(deps.paths);
       throw new Error(
         `could not create the Python environment; install python3 with venv support (Ubuntu: python3-venv). ${created.stderr.trim()}`,
       );

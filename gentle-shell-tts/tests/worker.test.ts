@@ -306,19 +306,67 @@ test("a pull after a terminal path rejects promptly instead of waiting forever",
   }
 });
 
-test("closing the generator early releases its request instead of waiting for the timeout", { timeout: 3000 }, async () => {
+test("closing the generator early releases its request once the worker acknowledges", { timeout: 3000 }, async () => {
+  const child = new FakeChild();
+  const worker = workerWith(child, 200);
+
+  try {
+    const { generator, id } = await pullFirstSentence(worker, child);
+    // Playback was stopped while a WAV was playing: the consumer just closes.
+    let released = false;
+    const closing = generator.return(null).then(() => {
+      released = true;
+    });
+    await nextTick();
+
+    assert.equal(released, false, "the request must not be released before the worker answers");
+    assert.match(child.requests.at(-1) ?? "", /"cancel"/, "the abandoned request must be cancelled, not left running");
+
+    child.emitEvent({ id, event: "cancelled", sentences: 1 });
+    await closing;
+    await worker.cancel();
+
+    assert.equal(released, true, "the acknowledgement must release the request");
+    assert.deepEqual(child.signals, [], "an acknowledged close must not let the cancel timeout kill the worker");
+  } finally {
+    worker.dispose();
+  }
+});
+
+test("a closed request the worker never acknowledges still hits the cancel timeout", { timeout: 3000 }, async () => {
   const child = new FakeChild();
   const worker = workerWith(child, 20);
 
   try {
     const { generator } = await pullFirstSentence(worker, child);
-    // Playback was stopped while a WAV was playing: the consumer just closes.
     await generator.return(null);
 
-    await worker.cancel();
+    assert.deepEqual(child.signals, ["SIGKILL"], "a wedged worker must still be killed");
+  } finally {
+    worker.dispose();
+  }
+});
 
-    assert.deepEqual(child.signals, [], "a closed generator must not let the cancel timeout kill the worker");
-    assert.match(child.requests.at(-1) ?? "", /"cancel"/, "the abandoned request must be cancelled, not left running");
+test("the worker runs isolated so a hostile PYTHONPATH cannot shadow piper", async () => {
+  const child = new FakeChild();
+  child.onRequest = (self, requestId) => self.emitEvent({ id: requestId, event: "done", sentences: 0 });
+  const spawned: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
+  const worker = new PiperWorker({
+    scriptPath: "/pkg/scripts/tts-worker.py",
+    pythonPath: "/venv/bin/python",
+    env: { PATH: "/usr/bin", PYTHONPATH: "/tmp/writable-piper" },
+    spawn: (_command, args, options) => {
+      spawned.push({ args, env: options.env });
+      return child as never;
+    },
+  });
+
+  try {
+    await drain(worker.synthesize(request));
+    const first = spawned[0] ?? assert.fail("the worker must be spawned");
+    assert.deepEqual(first.args, ["-I", "/pkg/scripts/tts-worker.py"], "`-I` before the script, which stays explicit");
+    assert.equal(first.env.PYTHONPATH, undefined, "no writable import path may be inherited");
+    assert.equal(first.env.PATH, "/usr/bin", "the environment audio needs must survive");
   } finally {
     worker.dispose();
   }

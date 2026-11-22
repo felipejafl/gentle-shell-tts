@@ -45,7 +45,7 @@ type Waiter = {
 export type SpawnWorker = (
   command: string,
   args: string[],
-  env: NodeJS.ProcessEnv,
+  options: { env: NodeJS.ProcessEnv; stdio: ["pipe", "pipe", "pipe"] },
 ) => ChildProcessWithoutNullStreams;
 
 export type PiperWorkerDeps = {
@@ -59,6 +59,18 @@ export type PiperWorkerDeps = {
 };
 
 let requestCounter = 0;
+
+/**
+ * Environment for the worker process: `-I` already makes Python ignore every
+ * `PYTHON*` variable, and dropping the import path here keeps a writable entry
+ * from even looking usable to a reader of this spawn.
+ */
+function isolatedEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  delete clean.PYTHONPATH;
+  delete clean.PYTHONHOME;
+  return clean;
+}
 
 function nextRequestId(): string {
   requestCounter += 1;
@@ -104,8 +116,11 @@ export class PiperWorker {
     // A fresh process can serve new requests again: only ids that already ended
     // stay terminal, and those are remembered per id.
     this.failure = null;
-    const child = spawn(this.deps.pythonPath, [this.deps.scriptPath], {
-      env: this.deps.env,
+    // `-I`: an isolated interpreter, so no user site-packages, no `PYTHONPATH`
+    // and no current directory can shadow the installed package with a planted
+    // `piper.py`; the script path stays the explicit argument it always was.
+    const child = spawn(this.deps.pythonPath, ["-I", this.deps.scriptPath], {
+      env: isolatedEnv(this.deps.env),
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -295,6 +310,14 @@ export class PiperWorker {
     child.kill("SIGKILL");
   }
 
+  /** Wait for a request's terminal event, dropping the sentences before it. */
+  private async acknowledged(id: string): Promise<void> {
+    while (true) {
+      const event = await this.next(id);
+      if (event.event === "done" || event.event === "cancelled" || event.event === "error") return;
+    }
+  }
+
   /**
    * Synthesize one text into per-sentence WAV files, yielding each sentence as
    * soon as it exists.
@@ -307,11 +330,15 @@ export class PiperWorker {
       return yield* this.stream(id);
     } finally {
       // Stopped playback closes the generator while the request is still
-      // running: asking the worker to abandon it here keeps the next cancel()
-      // from waiting out its timeout and killing the worker, which would throw
-      // the loaded model away on every stop. A request that already reached a
-      // terminal event is settled, so neither line runs again.
-      if (this.activeIds.has(id)) this.writeCancel(id);
+      // running: ask the worker to abandon it and wait for its acknowledgement
+      // before the caller removes the files it may still be writing. A request
+      // that already reached a terminal event is settled, so neither line runs
+      // again, and the worker's own cancel timeout still bounds the wait (and
+      // still kills a worker that never answers).
+      if (this.activeIds.has(id)) {
+        this.writeCancel(id);
+        await Promise.race([this.acknowledged(id).catch(() => {}), this.whenIdle([id])]);
+      }
       this.settle(id);
     }
   }

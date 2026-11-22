@@ -36,11 +36,17 @@ export function resolveTtsHome(env: NodeJS.ProcessEnv = process.env): string {
   }
 
   const configHome =
-    env.GENTLE_PI_CONFIG_HOME ??
-    env.PI_CODING_AGENT_DIR ??
+    envPath(env, "GENTLE_PI_CONFIG_HOME") ??
+    envPath(env, "PI_CODING_AGENT_DIR") ??
     join(homedir(), ".pi", "gentle-ai");
 
   return join(resolve(configHome), "tts");
+}
+
+/** A path variable's value, or null when it is unset, empty or only spaces. */
+function envPath(env: NodeJS.ProcessEnv, name: string): string | null {
+  const value = env[name]?.trim() ?? "";
+  return value.length > 0 ? value : null;
 }
 
 export function ttsPaths(home: string, workerScript: string): TtsPaths {

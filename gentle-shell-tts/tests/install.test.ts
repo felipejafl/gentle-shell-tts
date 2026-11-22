@@ -327,6 +327,50 @@ test("a symlinked virtual environment directory is refused", async () => {
   assert.deepEqual(calls, []);
 });
 
+/** A run stub whose `import pip` probe answers with the given exit code. */
+function venvRun(pipCode: number): { calls: string[][]; run: RunFn } {
+  const calls: string[][] = [];
+  const run: RunFn = async (command, args) => {
+    calls.push([command, ...args]);
+    const probe = command.endsWith("python") && args.join(" ") === "-I -c import pip";
+    return { code: probe ? pipCode : 0, stdout: "", stderr: "" };
+  };
+  return { calls, run };
+}
+
+test("a half-created venv is removed and reported instead of failing at pip", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    // `python3 -m venv` that lost python3-venv halfway: an interpreter, no pip.
+    writeFileSync(join(privateVenv(paths), "python"), "#!/bin/sh\n", { mode: 0o755 });
+    const { calls, run } = venvRun(1);
+
+    await assert.rejects(installRuntime({ paths, run }), /is not usable .*it was removed, run the install again/);
+
+    assert.equal(existsSync(join(paths.home, "venv")), false, "the broken environment must be removed");
+    assert.equal(calls.some((call) => call.includes("install")), false, "a broken environment must not reach pip");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a working venv is reused instead of being recreated", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    writeFileSync(join(privateVenv(paths), "python"), "#!/bin/sh\n", { mode: 0o755 });
+    const { calls, run } = venvRun(0);
+
+    await installRuntime({ paths, run });
+
+    assert.equal(calls.some((call) => call.join(" ").includes("-m venv")), false, "a usable environment is not recreated");
+    assert.equal(existsSync(paths.venvPython), true, "the working interpreter stays");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 /* ------------------------------------------------- partial download (D2) */
 
 /** Plant a path after the sweep that clears leftovers, before the write opens. */
