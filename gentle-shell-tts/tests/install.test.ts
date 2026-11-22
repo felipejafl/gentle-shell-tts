@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -123,9 +123,9 @@ test("a download larger than the pinned size is rejected without publishing the 
   }
 });
 
-type TrustFact = { uid: number; mode: number; kind: "dir" | "file" | "socket" };
+type TrustFact = { uid: number; mode: number; kind: "dir" | "file" | "socket" | "symlink" };
 
-/** Fake `stat` so the interpreter trust rules are tested without a real home. */
+/** Fake `lstat` so the interpreter trust rules are tested without a real home. */
 function fakeStat(entries: Record<string, TrustFact>) {
   return (path: string) => {
     const fact = entries[path];
@@ -135,6 +135,7 @@ function fakeStat(entries: Record<string, TrustFact>) {
       mode: fact.mode,
       isDirectory: () => fact.kind === "dir",
       isSocket: () => fact.kind === "socket",
+      isSymbolicLink: () => fact.kind === "symlink",
     };
   };
 }
@@ -208,5 +209,99 @@ test("an absent interpreter is not installed, and nothing is spawned", async () 
   const { calls, run } = recordingRun();
 
   assert.equal(await isRuntimeInstalled(paths, run, fakeStat(layout)), false);
+  assert.deepEqual(calls, []);
+});
+
+/* ------------------------------------------------------------------ B1 */
+
+/** The system interpreter the test links to; it must really belong to root. */
+const SYSTEM_PYTHON = "/usr/bin/python3";
+
+function privateVenv(paths: TtsPaths): string {
+  const bin = join(paths.home, "venv", "bin");
+  mkdirSync(bin, { recursive: true });
+  return bin;
+}
+
+test("a symlinked interpreter owned by the user is accepted even when its target is root's", async () => {
+  const uid = userInfo().uid;
+  const { directory, paths } = scratch();
+
+  try {
+    const bin = privateVenv(paths);
+    // A real virtualenv: bin/python -> bin/python3 -> /usr/bin/python3, which is
+    // root's (0755, and itself a link). Following the link is exactly the bug.
+    symlinkSync(SYSTEM_PYTHON, join(bin, "python3"));
+    symlinkSync("python3", paths.venvPython);
+
+    assert.equal(statSync(paths.venvPython).uid, 0, "the target of the link must belong to root");
+    assert.equal(lstatSync(paths.venvPython).uid, uid, "the link entry belongs to this user");
+
+    const { calls, run } = recordingRun();
+    assert.equal(
+      await isRuntimeInstalled(paths, run),
+      true,
+      "a user-owned link to the system interpreter must be trusted",
+    );
+    assert.deepEqual(calls, [[paths.venvPython, "-c", "import piper, onnxruntime"]]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a user-owned private directory with a regular interpreter is accepted", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    const bin = privateVenv(paths);
+    writeFileSync(join(bin, "python"), "#!/bin/sh\n", { mode: 0o755 });
+
+    const { calls, run } = recordingRun();
+    assert.equal(await isRuntimeInstalled(paths, run), true);
+    assert.deepEqual(calls, [[paths.venvPython, "-c", "import piper, onnxruntime"]]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a world-writable link is refused as an interpreter", async () => {
+  const uid = userInfo().uid;
+  const { paths } = scratch();
+  const layout = trustedLayout(paths, uid);
+  layout[paths.venvPython] = { uid, mode: 0o120776, kind: "symlink" };
+  const { calls, run } = recordingRun();
+
+  await assert.rejects(
+    isRuntimeInstalled(paths, run, fakeStat(layout)),
+    /refusing to run an interpreter from an untrusted directory/,
+  );
+  assert.deepEqual(calls, [], "a writable link must never be executed");
+});
+
+test("a link owned by another account is refused as an interpreter", async () => {
+  const uid = userInfo().uid;
+  const { paths } = scratch();
+  const layout = trustedLayout(paths, uid);
+  layout[paths.venvPython] = { uid: uid + 1, mode: 0o120777, kind: "symlink" };
+  const { calls, run } = recordingRun();
+
+  await assert.rejects(
+    isRuntimeInstalled(paths, run, fakeStat(layout)),
+    /refusing to run an interpreter from an untrusted directory/,
+  );
+  assert.deepEqual(calls, []);
+});
+
+test("a symlinked virtual environment directory is refused", async () => {
+  const uid = userInfo().uid;
+  const { paths } = scratch();
+  const layout = trustedLayout(paths, uid);
+  layout[join(paths.home, "venv")] = { uid, mode: 0o120777, kind: "symlink" };
+  const { calls, run } = recordingRun();
+
+  await assert.rejects(
+    isRuntimeInstalled(paths, run, fakeStat(layout)),
+    /the virtual environment .* is not a private directory owned by this user/,
+  );
   assert.deepEqual(calls, []);
 });

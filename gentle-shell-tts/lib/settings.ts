@@ -5,9 +5,10 @@
  * `schema` field, a tolerant parser that never throws on malformed input, and
  * an atomic write with owner-only permissions.
  */
-import { renameSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { mkdirSync } from "node:fs";
+
+import { currentUid, isPrivateDirectory, statReal, type StatFn } from "./trust.ts";
 
 export const TTS_SETTINGS_SCHEMA = "gentle-shell-tts.settings/v1";
 
@@ -104,15 +105,42 @@ export function readSettings(path: string): TtsSettings {
   }
 }
 
-/** Atomic write: a temp file beside the target, then one rename. */
-export function writeSettings(path: string, settings: TtsSettings): void {
-  mkdirSync(dirname(path), { recursive: true });
+/** Injected so a test can act as another account without a real one. */
+export type WriteSettingsDeps = {
+  stat?: StatFn;
+  uid?: number;
+};
+
+/**
+ * Atomic write: a temp file beside the target, then one rename.
+ *
+ * The directory must be private first: an attacker in a writable TTS home can
+ * pre-create the predictable temp path as a symlink and have the write land on
+ * an arbitrary file of the user's. Creating it exclusively (`wx`) makes such an
+ * entry fail the write instead of being followed.
+ */
+export function writeSettings(path: string, settings: TtsSettings, deps: WriteSettingsDeps = {}): void {
+  const stat = deps.stat ?? statReal;
+  const uid = deps.uid ?? currentUid();
+  const directory = dirname(path);
+
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!isPrivateDirectory(directory, uid, stat)) {
+    throw new Error(
+      `refusing to write ${path}: ${directory} is not a private directory owned by this user`,
+    );
+  }
+
   const temporary = `${path}.tmp-${process.pid}`;
+  let created = false;
   try {
-    writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    created = true;
     renameSync(temporary, path);
   } catch (error) {
-    rmSync(temporary, { force: true });
+    // Only a temp file this call really created is ours to remove: anything
+    // already at that path belongs to whoever put it there.
+    if (created) rmSync(temporary, { force: true });
     throw error;
   }
 }

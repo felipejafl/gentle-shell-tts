@@ -7,10 +7,10 @@
 import type { TtsPaths } from "./home.ts";
 import { TtsController } from "./controller.ts";
 import type { ExtensionCommandContext } from "./pi-types.ts";
-import { ensureReady, isRuntimeInstalled, isVoiceInstalled } from "./install.ts";
+import { ensureReady, isRuntimeInstalled, isVoiceInstalled, PIPER_VERSION } from "./install.ts";
 import { lastAssistantText } from "./last-response.ts";
 import { readSettings, writeSettings, type TtsSettings } from "./settings.ts";
-import { VOICE_CATALOG, defaultVoiceFor, findVoice } from "./voice-catalog.ts";
+import { VOICE_CATALOG, defaultVoiceFor, findVoice, type VoiceEntry } from "./voice-catalog.ts";
 
 export const TTS_COMMAND_NAME = "gentle:tts";
 export const TTS_STATUS_KEY = "gentle-shell-tts";
@@ -40,10 +40,46 @@ function usage(): string {
     "  resume  resume the paused playback",
     "  stop    stop the current playback",
     "  voice   choose the voice used for each language",
-    "  install download the offline runtime and the chosen voice",
+    "  install download the offline runtime and the configured voices",
     "  status  show backend, voice, install state and audio output",
     "  help    show this help",
   ].join("\n");
+}
+
+export type VoiceInstallResult = {
+  voiceId: string;
+  downloaded: boolean;
+};
+
+/**
+ * Every voice `install` has to fetch.
+ *
+ * A configured voice is reachable only when its own language is installed, so
+ * one target is derived per configured language instead of the fallback alone:
+ * choosing English while the language is `auto` used to download Spanish. With
+ * nothing configured, the effective language decides: the explicit one when the
+ * user picked it, otherwise the fallback, whose catalog default is installed.
+ */
+export function installTargets(settings: TtsSettings): VoiceEntry[] {
+  const languages = new Set(Object.keys(settings.voices));
+  if (settings.language !== "auto") languages.add(settings.language);
+  if (languages.size === 0) languages.add(settings.fallbackLanguage);
+
+  const targets: VoiceEntry[] = [];
+  for (const language of [...languages].sort()) {
+    const voice = defaultVoiceFor(language, settings.voices);
+    if (voice !== null && !targets.some((target) => target.id === voice.id)) targets.push(voice);
+  }
+  return targets;
+}
+
+/** One line naming the runtime and every voice the run downloaded or found. */
+export function installReport(runtimeInstalled: boolean, results: readonly VoiceInstallResult[]): string {
+  const voices = results.map(
+    (result) => `${result.voiceId}: ${result.downloaded ? "downloaded" : "already present"}`,
+  );
+  const runtime = runtimeInstalled ? "runtime already present" : "runtime installed";
+  return `Ready (${runtime}). Voices: ${voices.join(", ")}.`;
 }
 
 export function createTtsCommand(deps: TtsCommandDeps) {
@@ -95,20 +131,20 @@ export function createTtsCommand(deps: TtsCommandDeps) {
   }
 
   async function installVoices(ctx: ExtensionCommandContext, settings: TtsSettings): Promise<void> {
-    const language = settings.language === "auto" ? settings.fallbackLanguage : settings.language;
-    const voice = defaultVoiceFor(language, settings.voices);
-    if (voice === null) {
+    const targets = installTargets(settings);
+    if (targets.length === 0) {
+      const language = settings.language === "auto" ? settings.fallbackLanguage : settings.language;
       ctx.ui.notify(`No pinned offline voice for language "${language}".`, "warning");
       return;
     }
 
+    const totalMb = Math.round(targets.reduce((total, voice) => total + voice.modelBytes, 0) / 1_000_000);
     const confirmed = await ctx.ui.confirm(
       "Install offline speech",
       [
-        `Language: ${language}`,
-        `Voice: ${voice.label} (${voice.id})`,
-        `Model size: ${Math.round(voice.modelBytes / 1_000_000)} MB`,
-        "Python package: piper-tts " + "1.8.0 (about 50 MB, in a private virtual environment)",
+        `Voices: ${targets.map((voice) => `${voice.id} (${voice.label})`).join(", ")}`,
+        `Model size: ${totalMb} MB`,
+        `Python package: piper-tts ${PIPER_VERSION} (about 50 MB, in a private virtual environment)`,
         "",
         "Nothing is installed system-wide, and the download can be cancelled with Esc.",
       ].join("\n"),
@@ -120,15 +156,14 @@ export function createTtsCommand(deps: TtsCommandDeps) {
     };
 
     try {
-      const result = await ensureReady(
-        { paths: deps.paths, progress, env },
-        voice,
-      );
-      const parts = [
-        result.runtimeInstalled ? "runtime already present" : "runtime installed",
-        result.voiceInstalledNow ? "voice downloaded" : "voice already present",
-      ];
-      ctx.ui.notify(`Ready with ${voice.id}: ${parts.join(", ")}.`, "info");
+      const results: VoiceInstallResult[] = [];
+      let runtimeInstalled = true;
+      for (const voice of targets) {
+        const result = await ensureReady({ paths: deps.paths, progress, env }, voice);
+        if (results.length === 0) runtimeInstalled = result.runtimeInstalled;
+        results.push({ voiceId: voice.id, downloaded: result.voiceInstalledNow });
+      }
+      ctx.ui.notify(installReport(runtimeInstalled, results), "info");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(`Install failed: ${message}`, "error");

@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import type { AudioPlan } from "../lib/audio.ts";
 import { TtsController } from "../lib/controller.ts";
 import { ttsPaths, type TtsPaths } from "../lib/home.ts";
 import type { ChildHandle } from "../lib/player.ts";
+import { splitSentences, toSpeakable } from "../lib/sanitize.ts";
 import { DEFAULT_SETTINGS, type TtsSettings } from "../lib/settings.ts";
 import type { SynthesizeRequest, WorkerSentence } from "../lib/worker.ts";
 import { PiperWorker } from "../lib/worker.ts";
@@ -17,14 +18,16 @@ import { PiperWorker } from "../lib/worker.ts";
 class FakeWorker {
   readonly requests: SynthesizeRequest[] = [];
   cancelled = false;
+  /** Sentence file names are unique across requests, as a real worker's are. */
+  private emitted = 0;
 
   async *synthesize(request: SynthesizeRequest): AsyncGenerator<WorkerSentence> {
     this.requests.push(request);
-    for (let index = 0; index < 3; index += 1) {
-      const path = join(request.outDir, `s${index}.wav`);
-      writeFileSync(path, "RIFF");
-      yield { index, path, durationMs: 120 };
-    }
+    const index = this.emitted;
+    this.emitted += 1;
+    const path = join(request.outDir, `s${index}.wav`);
+    writeFileSync(path, "RIFF");
+    yield { index, path, durationMs: 120 };
   }
 
   cancel(): void {
@@ -314,8 +317,8 @@ test("stop during the runtime probe cancels the pending speak", async () => {
 
     const later = await controller.speak("Tres.", settings);
     assert.equal(later.ok, true, later.message);
-    assert.equal(later.sentences, 3, "a later speak must run normally");
-    assert.equal(spawned.length, 3);
+    assert.equal(later.sentences, 1, "a later speak must run normally");
+    assert.equal(spawned.length, 1);
   } finally {
     controller.dispose();
     rmSync(directory, { recursive: true, force: true });
@@ -391,6 +394,88 @@ test("a backend, language or environment change rebuilds the cached player", { t
     const again = await speak("Cuatro.");
     assert.equal(again.command, "pw-play", "switching back must not send the answer text to the player");
     assert.match(again.args.at(-1) ?? "", /\.wav$/);
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ B3 */
+
+/** Long enough to need several chunks, and without an inner sentence end. */
+const UNPUNCTUATED =
+  "Pedro camina por la calle sin prisa y sin rumbo fijo mientras piensa en la respuesta que debe dar al resto del equipo";
+
+function piecesOf(text: string, chunkChars: number): string[] {
+  return splitSentences(
+    toSpeakable(text, { maxChars: settings.maxChars, skipCodeBlocks: settings.skipCodeBlocks }),
+    chunkChars,
+  );
+}
+
+test("chunkChars bounds what each worker request carries", async () => {
+  const { directory, worker, controller } = fixture();
+  const pieces = piecesOf(UNPUNCTUATED, 60);
+
+  try {
+    const outcome = await controller.speak(UNPUNCTUATED, { ...settings, chunkChars: 60 });
+
+    assert.ok(pieces.length > 1, "the text must need more than one piece");
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.deepEqual(
+      worker.requests.map((request) => request.text),
+      pieces,
+      "the worker must receive the split pieces, in order, not the whole text",
+    );
+    assert.equal(
+      new Set(worker.requests.map((request) => request.outDir)).size,
+      worker.requests.length,
+      "each piece needs its own output directory or its sentence files collide",
+    );
+    assert.equal(outcome.sentences, pieces.length, "speak reports the pieces it played");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("split pieces play in the order they were synthesized", async () => {
+  const { directory, worker, spawned, controller } = fixture();
+  const pieces = piecesOf(UNPUNCTUATED, 60);
+
+  try {
+    const outcome = await controller.speak(UNPUNCTUATED, { ...settings, chunkChars: 60 });
+
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.equal(spawned.length, pieces.length);
+    assert.deepEqual(
+      spawned.map((entry) => dirname(entry.args.at(-1) ?? "")),
+      worker.requests.map((request) => request.outDir),
+      "playback must follow the synthesis order",
+    );
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("stop still ends a run split into several pieces", async () => {
+  const { directory, worker, spawned, controller } = fixture({ holdPlayback: true });
+  const pieces = piecesOf(UNPUNCTUATED, 40);
+
+  try {
+    const playback = controller.speak(UNPUNCTUATED, { ...settings, chunkChars: 40 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const stopped = controller.stop();
+    const outcome = await playback;
+
+    assert.equal(stopped.ok, true);
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.equal(outcome.message, "Stopped.");
+    assert.equal(controller.busy, false, "a stopped run must free the controller");
+    assert.equal(spawned.length < pieces.length, true, "stop must end the run early");
+    assert.equal(worker.cancelled, true, "stop must cancel the worker");
   } finally {
     controller.dispose();
     rmSync(directory, { recursive: true, force: true });

@@ -1,7 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
 import { DEFAULT_SETTINGS, parseSettings, readSettings, writeSettings } from "../lib/settings.ts";
@@ -206,4 +217,59 @@ test("an owned, private runtime dir with a sound socket is accepted", () => {
 
   const noSocket = fakeStat({ "/run/user/1000": { uid, mode: 0o700, kind: "dir" } });
   assert.equal(resolveRuntimeDir({}, uid, noSocket), null, "a socket is still required");
+});
+
+/* ------------------------------------------------------------------ B2 */
+
+test("settings are refused in a directory another account can write", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tts-settings-open-"));
+  const path = join(directory, "settings.json");
+
+  try {
+    chmodSync(directory, 0o777);
+
+    assert.throws(
+      () => writeSettings(path, DEFAULT_SETTINGS),
+      /private directory owned by this user/,
+      "a world-writable directory lets an attacker pre-create the temp path",
+    );
+    assert.deepEqual(readdirSync(directory), [], "a refused write must not create anything");
+  } finally {
+    chmodSync(directory, 0o700);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("settings are refused in a directory owned by another account", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tts-settings-foreign-"));
+  const path = join(directory, "settings.json");
+
+  try {
+    assert.throws(
+      () => writeSettings(path, DEFAULT_SETTINGS, { uid: userInfo().uid + 1 }),
+      /private directory owned by this user/,
+    );
+    assert.deepEqual(readdirSync(directory), [], "a refused write must not create anything");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a pre-existing temp path is never followed", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tts-settings-symlink-"));
+  const path = join(directory, "settings.json");
+  const victim = join(directory, "victim.txt");
+  const temporary = `${path}.tmp-${process.pid}`;
+
+  try {
+    writeFileSync(victim, "private notes\n", { mode: 0o600 });
+    symlinkSync(victim, temporary);
+
+    assert.throws(() => writeSettings(path, DEFAULT_SETTINGS), /EEXIST/);
+    assert.equal(readFileSync(victim, "utf8"), "private notes\n", "the link target must be untouched");
+    assert.equal(existsSync(path), false, "no settings file may be published");
+    assert.equal(lstatSync(temporary).isSymbolicLink(), true, "another account's entry is left alone");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

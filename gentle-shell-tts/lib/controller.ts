@@ -6,7 +6,7 @@
  * files, playback consumes them in order, and stop cancels both.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -303,8 +303,8 @@ export class TtsController {
       };
     }
 
-    const sentences = splitSentences(spoken, settings.chunkChars);
-    if (sentences.length === 0) {
+    const pieces = splitSentences(spoken, settings.chunkChars);
+    if (pieces.length === 0) {
       return { ok: false, message: "Nothing to read in the last answer.", sentences: 0, language, voice: voice.id };
     }
 
@@ -315,27 +315,38 @@ export class TtsController {
     const worker = this.ensureWorker();
     const voicePath = voiceModelPath(this.deps.paths.voices, voice.id);
 
+    // The configured chunk size decides the requests: the worker started from
+    // zero on every request, so a shared directory would overwrite a sentence
+    // that is still queued or playing. One directory per piece instead.
+    const pieceDir = (index: number): string => {
+      const directory = join(outDir, `p${index}`);
+      mkdirSync(directory, { recursive: true });
+      return directory;
+    };
+
     const tracks = async function* (): AsyncGenerator<Track> {
       const buffered: string[] = [];
       let firstSoundSent = false;
 
-      for await (const sentence of worker.synthesize({
-        text: spoken,
-        voiceId: voice.id,
-        voicePath,
-        outDir,
-        lengthScale: settings.lengthScale,
-      })) {
-        if (!firstSoundSent && buffered.length + 1 < settings.lookahead) {
-          buffered.push(sentence.path);
-          continue;
+      for (const [index, piece] of pieces.entries()) {
+        for await (const sentence of worker.synthesize({
+          text: piece,
+          voiceId: voice.id,
+          voicePath,
+          outDir: pieceDir(index),
+          lengthScale: settings.lengthScale,
+        })) {
+          if (!firstSoundSent && buffered.length + 1 < settings.lookahead) {
+            buffered.push(sentence.path);
+            continue;
+          }
+          firstSoundSent = true;
+          while (buffered.length > 0) {
+            const path = buffered.shift();
+            if (path !== undefined) yield { kind: "wav-file", path };
+          }
+          yield { kind: "wav-file", path: sentence.path };
         }
-        firstSoundSent = true;
-        while (buffered.length > 0) {
-          const path = buffered.shift();
-          if (path !== undefined) yield { kind: "wav-file", path };
-        }
-        yield { kind: "wav-file", path: sentence.path };
       }
 
       while (buffered.length > 0) {
@@ -348,7 +359,7 @@ export class TtsController {
       const result = await player.play(tracks());
 
       if (result.error !== undefined) {
-        return { ok: false, message: `Playback failed: ${result.error}`, sentences: sentences.length, language, voice: voice.id };
+        return { ok: false, message: `Playback failed: ${result.error}`, sentences: pieces.length, language, voice: voice.id };
       }
       if (result.stopped) {
         return { ok: true, message: "Stopped.", sentences: result.played, language, voice: voice.id };
