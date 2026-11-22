@@ -1,0 +1,151 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { SpeechPlayer, type ChildHandle, type Track } from "../lib/player.ts";
+
+type Behavior = { exitCode?: number | null; hold?: boolean };
+
+class FakeChild implements ChildHandle {
+  readonly signals: string[] = [];
+  private listeners = new Map<string, Array<(value?: unknown) => void>>();
+
+  kill(signal?: NodeJS.Signals): boolean {
+    this.signals.push(signal ?? "SIGTERM");
+    if (signal === "SIGKILL") setTimeout(() => this.emit("exit", null), 0);
+    return true;
+  }
+
+  once(event: "exit" | "error", listener: (value?: unknown) => void): unknown {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    return this;
+  }
+
+  emit(event: "exit" | "error", value?: unknown): void {
+    for (const listener of this.listeners.get(event) ?? []) listener(value);
+  }
+}
+
+/** One fake player process per file, following the scripted behavior. */
+function makePlayer(behaviors: Behavior[]) {
+  const children: FakeChild[] = [];
+  const spawns: string[][] = [];
+
+  const player = new SpeechPlayer({
+    player: { command: "pw-play", args: [], signalControl: true },
+    env: {},
+    spawnPlayback: (_command, args) => {
+      const behavior = behaviors[children.length] ?? {};
+      const child = new FakeChild();
+      children.push(child);
+      spawns.push(args);
+      if (behavior.hold !== true) {
+        setTimeout(() => child.emit("exit", behavior.exitCode ?? 0), 0);
+      }
+      return child;
+    },
+  });
+
+  return { player, children, spawns };
+}
+
+async function* files(...names: string[]): AsyncGenerator<Track> {
+  for (const name of names) yield { kind: "wav-file", path: name };
+}
+
+const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+test("files are played in order", async () => {
+  const { player, spawns } = makePlayer([{}, {}, {}]);
+  const result = await player.play(files("a.wav", "b.wav", "c.wav"));
+
+  assert.deepEqual(result, { played: 3, stopped: false });
+  assert.deepEqual(spawns.map((args) => args.at(-1)), ["a.wav", "b.wav", "c.wav"]);
+  assert.equal(player.getState(), "idle");
+});
+
+test("pause stops the running player and resume continues it", async () => {
+  const { player, children } = makePlayer([{ hold: true }]);
+
+  const playback = player.play(files("only.wav"));
+  await settle();
+  const child = children[0];
+
+  assert.equal(player.pause(), true);
+  assert.deepEqual(child?.signals, ["SIGSTOP"]);
+  assert.equal(player.getState(), "paused");
+
+  assert.equal(player.resume(), true);
+  assert.deepEqual(child?.signals, ["SIGSTOP", "SIGCONT"]);
+  assert.equal(player.getState(), "speaking");
+
+  child?.emit("exit", 0);
+  const result = await playback;
+
+  assert.equal(result.played, 1);
+  assert.equal(player.getState(), "idle");
+});
+
+test("the state listener sees speaking, paused, speaking, idle", async () => {
+  const states: string[] = [];
+  const player = new SpeechPlayer({
+    player: { command: "pw-play", args: [], signalControl: true },
+    env: {},
+    onState: (state) => states.push(state),
+    spawnPlayback: () => {
+      const child = new FakeChild();
+      setTimeout(() => child.emit("exit", 0), 5);
+      return child;
+    },
+  });
+
+  const playback = player.play(files("a.wav"));
+  await new Promise((resolve) => setTimeout(resolve, 1));
+  player.pause();
+  player.resume();
+  await playback;
+
+  assert.deepEqual(states, ["speaking", "paused", "speaking", "idle"]);
+});
+
+test("stop kills the player and ends the queue", async () => {
+  const { player, children } = makePlayer([{ hold: true }, { hold: true }]);
+
+  const playback = player.play(files("a.wav", "b.wav"));
+  await settle();
+
+  player.stop();
+  const result = await playback;
+
+  assert.deepEqual(children[0]?.signals, ["SIGKILL"]);
+  assert.equal(result.stopped, true);
+  assert.equal(result.played, 1);
+  assert.equal(player.getState(), "idle");
+});
+
+test("a player that cannot pause reports it instead of pretending", async () => {
+  const child = new FakeChild();
+  const player = new SpeechPlayer({
+    player: { command: "spd-say", args: ["-w"], signalControl: false },
+    env: {},
+    spawnPlayback: () => child,
+  });
+
+  const playback = player.play(files("texto"));
+  await settle();
+
+  assert.equal(player.pause(), false);
+  assert.deepEqual(child.signals, []);
+
+  player.stop();
+  await playback;
+});
+
+test("a failing player surfaces the error and stops the queue", async () => {
+  const { player } = makePlayer([{ exitCode: 2 }, {}]);
+  const result = await player.play(files("a.wav", "b.wav"));
+
+  assert.equal(result.played, 1);
+  assert.equal(result.error, "pw-play exited with code 2");
+});

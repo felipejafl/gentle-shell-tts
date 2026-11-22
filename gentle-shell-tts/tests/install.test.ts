@@ -1,0 +1,212 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+
+import { readInstallMarker, installVoice, isRuntimeInstalled, type RunFn } from "../lib/install.ts";
+import { ttsPaths, voiceConfigPath, voiceModelPath, type TtsPaths } from "../lib/home.ts";
+import type { VoiceEntry } from "../lib/voice-catalog.ts";
+
+const CONFIG_BODY = '{"audio":{"sample_rate":22050}}\n';
+const MODEL_BODY = Buffer.from("this is not a pinned piper model\n");
+
+function sha256(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** A pinned entry whose digests the test controls. */
+function entry(overrides: Partial<VoiceEntry> = {}): VoiceEntry {
+  return {
+    id: "es_ES-carlfm-x_low",
+    language: "es",
+    label: "Spanish, Spain (male, fastest)",
+    quality: "x_low",
+    modelUrl: "https://voices.example/es/voice.onnx",
+    configUrl: "https://voices.example/es/voice.onnx.json",
+    modelSha256: sha256(MODEL_BODY),
+    modelBytes: MODEL_BODY.byteLength,
+    configSha256: sha256(CONFIG_BODY),
+    configBytes: CONFIG_BODY.length,
+    ...overrides,
+  };
+}
+
+/** A fetch whose body is a Node stream, like a stubbed download. */
+function nodeStreamFetch(modelBody: Buffer): typeof fetch {
+  return (async (input: string | URL | Request) => {
+    const url = String(input);
+    const body = url.endsWith(".json") ? Readable.from([Buffer.from(CONFIG_BODY)]) : Readable.from([modelBody]);
+    return { ok: true, status: 200, body } as unknown as Response;
+  }) as typeof fetch;
+}
+
+function noSpawnRun(): RunFn {
+  return async () => {
+    throw new Error("installVoice must never run a subprocess");
+  };
+}
+
+function scratch() {
+  const directory = mkdtempSync(join(tmpdir(), "tts-install-"));
+  return { directory, paths: ttsPaths(directory, "/pkg/scripts/tts-worker.py") };
+}
+
+function leftovers(directory: string): string[] {
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory).filter((name) => name.includes(".part-"));
+}
+
+test("installVoice rejects a voice whose downloaded bytes do not match the pinned digest", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    const voice = entry({ modelSha256: sha256("the pinned model bytes that never arrive") });
+
+    await assert.rejects(
+      installVoice({ paths, fetchImpl: nodeStreamFetch(MODEL_BODY), run: noSpawnRun() }, voice),
+      /digest mismatch for https:\/\/voices\.example\/es\/voice\.onnx/,
+    );
+
+    assert.equal(existsSync(voiceModelPath(paths.voices, voice.id)), false, "the model must not be published");
+    assert.deepEqual(leftovers(paths.voices), [], "no partial download may survive");
+    assert.equal(readInstallMarker(paths)?.voices[voice.id], undefined, "a rejected voice is not recorded");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("installVoice streams and verifies the web ReadableStream that fetch really returns", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    const voice = entry();
+    // A real `fetch` response body is a web ReadableStream, not a Node stream.
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      return new Response(url.endsWith(".json") ? CONFIG_BODY : MODEL_BODY, { status: 200 });
+    }) as typeof fetch;
+
+    const downloaded = await installVoice({ paths, fetchImpl, run: noSpawnRun() }, voice);
+
+    assert.equal(downloaded, true);
+    assert.equal(existsSync(voiceModelPath(paths.voices, voice.id)), true);
+    assert.equal(existsSync(voiceConfigPath(paths.voices, voice.id)), true);
+    assert.deepEqual(readInstallMarker(paths)?.voices[voice.id], {
+      modelSha256: sha256(MODEL_BODY),
+      modelBytes: MODEL_BODY.byteLength,
+    });
+    assert.deepEqual(leftovers(paths.voices), []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a download larger than the pinned size is rejected without publishing the model", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    const voice = entry({ modelBytes: MODEL_BODY.byteLength - 5 });
+    const oversized = Buffer.concat([MODEL_BODY, Buffer.from("extra bytes")]);
+
+    await assert.rejects(
+      installVoice({ paths, fetchImpl: nodeStreamFetch(oversized), run: noSpawnRun() }, voice),
+      /exceeded its pinned size/,
+    );
+
+    assert.equal(existsSync(voiceModelPath(paths.voices, voice.id)), false);
+    assert.deepEqual(leftovers(paths.voices), []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+type TrustFact = { uid: number; mode: number; kind: "dir" | "file" | "socket" };
+
+/** Fake `stat` so the interpreter trust rules are tested without a real home. */
+function fakeStat(entries: Record<string, TrustFact>) {
+  return (path: string) => {
+    const fact = entries[path];
+    if (fact === undefined) return null;
+    return {
+      uid: fact.uid,
+      mode: fact.mode,
+      isDirectory: () => fact.kind === "dir",
+      isSocket: () => fact.kind === "socket",
+    };
+  };
+}
+
+/** A private, owned home with an owned interpreter, overridable per case. */
+function trustedLayout(paths: TtsPaths, uid: number): Record<string, TrustFact> {
+  return {
+    [paths.home]: { uid, mode: 0o700, kind: "dir" },
+    [join(paths.home, "venv")]: { uid, mode: 0o700, kind: "dir" },
+    [paths.venvPython]: { uid, mode: 0o755, kind: "file" },
+  };
+}
+
+function recordingRun(): { calls: string[][]; run: RunFn } {
+  const calls: string[][] = [];
+  const run: RunFn = async (command, args) => {
+    calls.push([command, ...args]);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  return { calls, run };
+}
+
+test("an interpreter under a foreign-owned or writable home is never executed", async () => {
+  const uid = userInfo().uid;
+  const { paths } = scratch();
+  const cases: Array<[string, (layout: Record<string, TrustFact>) => void]> = [
+    ["another account owns the home", (layout) => {
+      layout[paths.home] = { uid: uid + 1, mode: 0o700, kind: "dir" };
+    }],
+    ["the home is group writable", (layout) => {
+      layout[paths.home] = { uid, mode: 0o770, kind: "dir" };
+    }],
+    ["the venv is world writable", (layout) => {
+      layout[join(paths.home, "venv")] = { uid, mode: 0o777, kind: "dir" };
+    }],
+    ["the interpreter is world writable", (layout) => {
+      layout[paths.venvPython] = { uid, mode: 0o777, kind: "file" };
+    }],
+  ];
+
+  for (const [label, breakLayout] of cases) {
+    const layout = trustedLayout(paths, uid);
+    breakLayout(layout);
+    const { calls, run } = recordingRun();
+
+    await assert.rejects(
+      isRuntimeInstalled(paths, run, fakeStat(layout)),
+      /refusing to run an interpreter from an untrusted directory/,
+      label,
+    );
+    assert.deepEqual(calls, [], `${label}: the interpreter must not be spawned`);
+  }
+});
+
+test("a private, owned interpreter with an owned home is probed once", async () => {
+  const uid = userInfo().uid;
+  const { paths } = scratch();
+  const { calls, run } = recordingRun();
+
+  const installed = await isRuntimeInstalled(paths, run, fakeStat(trustedLayout(paths, uid)));
+
+  assert.equal(installed, true);
+  assert.deepEqual(calls, [[paths.venvPython, "-c", "import piper, onnxruntime"]]);
+});
+
+test("an absent interpreter is not installed, and nothing is spawned", async () => {
+  const uid = userInfo().uid;
+  const { paths } = scratch();
+  const layout = trustedLayout(paths, uid);
+  delete layout[paths.venvPython];
+  const { calls, run } = recordingRun();
+
+  assert.equal(await isRuntimeInstalled(paths, run, fakeStat(layout)), false);
+  assert.deepEqual(calls, []);
+});
