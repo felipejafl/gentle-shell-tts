@@ -94,6 +94,10 @@ export class SpeechPlayer {
    * the speaker is busy: pulling one track at a time synthesized the rest only
    * after the previous audio had ended. Resolves when the queue is exhausted,
    * stopped, cancelled or failed; it never throws.
+   *
+   * The source is closed exactly once however playback ends, so the producer can
+   * release what it was holding (a worker request behind a stopped run, for
+   * example) instead of leaking it.
    */
   async play(tracks: AsyncIterable<Track>, lookahead = 1): Promise<PlayResult> {
     this.cancelled = false;
@@ -101,9 +105,31 @@ export class SpeechPlayer {
     let error: string | undefined;
     let signalUnsupported: boolean | undefined;
     const source = tracks[Symbol.asyncIterator]();
+    let closed = false;
+    /**
+     * Ask the source to finish. Closing is a request, not a wait: a source
+     * suspended on a worker that never answers would otherwise hold the result
+     * hostage, and the caller still gets its answer on time.
+     */
+    const closeSource = (): void => {
+      if (closed) return;
+      closed = true;
+      try {
+        void Promise.resolve(source.return?.()).catch(() => {});
+      } catch {
+        this.deps.debug?.("the source threw while closing");
+      }
+    };
     const ahead: Array<Promise<IteratorResult<Track>>> = [];
     const fill = (): void => {
-      for (let index = ahead.length; index < Math.max(1, lookahead); index += 1) ahead.push(source.next());
+      for (let index = ahead.length; index < Math.max(1, lookahead); index += 1) {
+        const pending = source.next();
+        // A pull can reject while a track is still playing, which would be an
+        // unhandled rejection: keep it handled here and let the loop below
+        // surface it as the playback error when it waits on it.
+        pending.catch(() => {});
+        ahead.push(pending);
+      }
     };
 
     try {
@@ -129,6 +155,7 @@ export class SpeechPlayer {
     } finally {
       // Requests left ahead of a stopped or failed run are abandoned here; the
       // source rejects them when its worker is cancelled.
+      closeSource();
       for (const pending of ahead) void pending.catch(() => {});
       this.child = null;
       this.setState("idle");

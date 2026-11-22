@@ -3,7 +3,17 @@
  *
  * The controller owns the long-lived Piper worker and the playback state, and it
  * keeps the two independent: synthesis runs ahead of playback into sentence WAV
- * files, playback consumes them in order, and stop cancels both.
+ * files, playback consumes them in order.
+ *
+ * One speak is one run, and the run holds the only cancellation the run obeys:
+ * `stop()` and `dispose()` cancel the run in flight, every loop in the run asks
+ * that signal before doing more work, and the run's temporary directory is not
+ * removed until the worker acknowledged the cancel of the request it started.
+ * The run does not own its source by hand: the player closes the iterable on
+ * every exit path, so the producing generator releases its worker request
+ * exactly once. `dispose()` is terminal — a disposed controller creates no
+ * player, no worker and no run, and a speak still in flight ends instead of
+ * reviving them.
  */
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -47,11 +57,59 @@ export type ControllerDeps = {
   voiceInstalled?: (paths: TtsPaths, voice: VoiceEntry) => boolean;
   resolvePlan?: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => AudioPlan | null;
   worker?: PiperWorker;
+  /** Injected in tests so a run whose worker cannot be built can be exercised. */
+  createWorker?: () => PiperWorker;
+  /** Root of a run's temporary directory; overridden by tests. */
+  tempDir?: () => string;
   onState?: (state: PlayerState) => void;
   debug?: (message: string) => void;
 };
 
 const STATUS_KEY = "gentle-shell-tts";
+
+/** Message of every outcome a disposed controller answers with. */
+const CLOSED_MESSAGE = "The session is closed; start a new session to read answers aloud.";
+
+/** What a run needs to synthesize and play, captured once its setup succeeded. */
+type RunAudio = {
+  worker: PiperWorker;
+  pieces: string[];
+  voice: VoiceEntry;
+  voicePath: string;
+  outDir: string;
+  settings: TtsSettings;
+};
+
+/**
+ * One speak in flight: the cancellation the whole run obeys, plus the cancel it
+ * sent to the worker, so the caller can wait for the worker to settle before the
+ * files it may still be writing are removed.
+ */
+export class SpeakRun {
+  private cancelled = false;
+  private pendingCancel: Promise<void> | null = null;
+
+  /** False once `stop()` or `dispose()` cancelled this run. */
+  get active(): boolean {
+    return !this.cancelled;
+  }
+
+  cancel(): void {
+    this.cancelled = true;
+  }
+
+  /** Remember a cancel sent to the worker, without waiting for it. */
+  trackCancel(pending: Promise<void> | void): void {
+    this.pendingCancel = Promise.resolve(pending);
+  }
+
+  /** The cancel already requested, taken so only one cleanup waits on it. */
+  takeCancel(): Promise<void> | null {
+    const pending = this.pendingCancel;
+    this.pendingCancel = null;
+    return pending;
+  }
+}
 
 /** Identity of a plan: player argv, text delivery plus the environment it needs. */
 function playerKey(plan: AudioPlan): string {
@@ -97,12 +155,10 @@ export class TtsController {
   private worker: PiperWorker | null = null;
   private player: SpeechPlayer | null = null;
   private playerKey: string | null = null;
-  private speaking = false;
-  private synthesizing = false;
-  /** Set by `stop()` so a speak still probing its runtime never starts playing. */
-  private stopRequested = false;
-  /** Cancel already sent to the worker, awaited before its files are removed. */
-  private pendingCancel: Promise<void> | null = null;
+  /** The run in flight, or null when the controller is idle. */
+  private run: SpeakRun | null = null;
+  /** Set by `dispose()` and never cleared: a closed session stays closed. */
+  private disposed = false;
 
   constructor(deps: ControllerDeps) {
     this.deps = deps;
@@ -137,15 +193,23 @@ export class TtsController {
     return resolver(this.env, this.platform);
   }
 
+  /** A disposed controller never creates a process again. */
+  private assertUsable(): void {
+    if (this.disposed) throw new Error(CLOSED_MESSAGE);
+  }
+
   private ensureWorker(): PiperWorker {
-    if (this.worker === null) {
-      this.worker = this.deps.worker ?? new PiperWorker({
+    if (this.worker !== null) return this.worker;
+    this.assertUsable();
+    this.worker =
+      this.deps.worker ??
+      this.deps.createWorker?.() ??
+      new PiperWorker({
         scriptPath: this.deps.paths.workerScript,
         pythonPath: this.deps.paths.venvPython,
         env: this.env,
         debug: this.deps.debug,
       });
-    }
     return this.worker;
   }
 
@@ -158,6 +222,7 @@ export class TtsController {
       this.player = null;
     }
     if (this.player === null) {
+      this.assertUsable();
       this.playerKey = key;
       this.player = new SpeechPlayer({
         player: plan.player,
@@ -218,7 +283,10 @@ export class TtsController {
    * would share one player and interleave their files.
    */
   async speak(rawText: string, settings: TtsSettings): Promise<SpeakOutcome> {
-    if (this.speaking) {
+    // A closed session is not revived: this speak would have to create the
+    // player and the worker that `dispose()` released.
+    if (this.disposed) return this.closedOutcome("", "");
+    if (this.run !== null) {
       return {
         ok: false,
         message: "Already reading; stop it first.",
@@ -228,17 +296,22 @@ export class TtsController {
       };
     }
 
-    this.speaking = true;
-    this.stopRequested = false;
+    const run = new SpeakRun();
+    this.run = run;
     try {
-      return await this.runSpeak(rawText, settings);
+      return await this.runSpeak(run, rawText, settings);
     } finally {
-      this.speaking = false;
-      this.stopRequested = false;
+      // `dispose()` already forgot the run; otherwise this speak frees itself.
+      if (this.run === run) this.run = null;
     }
   }
 
-  private async runSpeak(rawText: string, settings: TtsSettings): Promise<SpeakOutcome> {
+  private get tempRoot(): string {
+    const { tempDir } = this.deps;
+    return tempDir === undefined ? tmpdir() : tempDir();
+  }
+
+  private async runSpeak(run: SpeakRun, rawText: string, settings: TtsSettings): Promise<SpeakOutcome> {
     const spoken = toSpeakable(rawText, {
       maxChars: settings.maxChars,
       skipCodeBlocks: settings.skipCodeBlocks,
@@ -251,7 +324,7 @@ export class TtsController {
     const { language, voice } = this.planVoice(spoken, settings);
 
     if (settings.backend === "system") {
-      return this.speakWithSystemVoice(spoken, language);
+      return this.speakWithSystemVoice(run, spoken, language);
     }
 
     if (voice === null) {
@@ -278,9 +351,11 @@ export class TtsController {
         voice: voice.id,
       };
     }
-    // `stop()` may have answered while the probe was in flight; the run is still
-    // pending, so it must end instead of starting playback.
-    if (this.stopRequested) return this.stoppedOutcome(language, voice.id);
+    // The probe took time: the run may have been stopped, or its session may
+    // have closed, and then nothing more may start.
+    const blocked = this.blockedOutcome(run, language, voice.id);
+    if (blocked !== null) return blocked;
+
     const voiceReady = (this.deps.voiceInstalled ?? isVoiceInstalled)(this.deps.paths, voice);
     if (!runtime || !voiceReady) {
       return {
@@ -308,62 +383,41 @@ export class TtsController {
       return { ok: false, message: "Nothing to read in the last answer.", sentences: 0, language, voice: voice.id };
     }
 
-    const player = this.ensurePlayer(plan);
-    this.synthesizing = true;
-
-    const outDir = mkdtempSync(join(tmpdir(), "gentle-tts-"));
-    const worker = this.ensureWorker();
-    const voicePath = voiceModelPath(this.deps.paths.voices, voice.id);
-
-    // The configured chunk size decides the requests: the worker started from
-    // zero on every request, so a shared directory would overwrite a sentence
-    // that is still queued or playing. One directory per piece instead.
-    const pieceDir = (index: number): string => {
-      const directory = join(outDir, `p${index}`);
-      mkdirSync(directory, { recursive: true });
-      return directory;
-    };
-
-    const tracks = async function* (): AsyncGenerator<Track> {
-      const buffered: string[] = [];
-      let firstSoundSent = false;
-
-      for (const [index, piece] of pieces.entries()) {
-        for await (const sentence of worker.synthesize({
-          text: piece,
-          voiceId: voice.id,
-          voicePath,
-          outDir: pieceDir(index),
-          lengthScale: settings.lengthScale,
-        })) {
-          if (!firstSoundSent && buffered.length + 1 < settings.lookahead) {
-            buffered.push(sentence.path);
-            continue;
-          }
-          firstSoundSent = true;
-          while (buffered.length > 0) {
-            const path = buffered.shift();
-            if (path !== undefined) yield { kind: "wav-file", path };
-          }
-          yield { kind: "wav-file", path: sentence.path };
-        }
-      }
-
-      while (buffered.length > 0) {
-        const path = buffered.shift();
-        if (path !== undefined) yield { kind: "wav-file", path };
-      }
-    };
+    // Setup: the worker, the player and this run's own directory. A failure is
+    // reported instead of thrown and leaves the controller idle, so the next
+    // speak starts from the same clean state as the first one.
+    let player: SpeechPlayer;
+    let audio: RunAudio;
+    try {
+      this.assertUsable();
+      const worker = this.ensureWorker();
+      player = this.ensurePlayer(plan);
+      audio = {
+        worker,
+        pieces,
+        voice,
+        voicePath: voiceModelPath(this.deps.paths.voices, voice.id),
+        outDir: mkdtempSync(join(this.tempRoot, "gentle-tts-")),
+        settings,
+      };
+    } catch (error) {
+      return this.setupFailedOutcome(run, error, language, voice.id);
+    }
 
     try {
-      const result = await player.play(tracks(), settings.lookahead);
+      const result = await player.play(this.tracks(run, audio), settings.lookahead);
 
       if (result.error !== undefined) {
-        return { ok: false, message: `Playback failed: ${result.error}`, sentences: pieces.length, language, voice: voice.id };
+        return {
+          ok: false,
+          message: `Playback failed: ${result.error}`,
+          sentences: pieces.length,
+          language,
+          voice: voice.id,
+        };
       }
-      if (result.stopped) {
-        return { ok: true, message: "Stopped.", sentences: result.played, language, voice: voice.id };
-      }
+      if (this.disposed) return this.closedOutcome(language, voice.id);
+      if (result.stopped) return this.stoppedOutcome(language, voice.id, result.played);
       return {
         ok: true,
         message: `Read ${result.played} sentence(s) with ${voice.id}${plan.note !== undefined ? ` (${plan.note})` : ""}.`,
@@ -372,39 +426,121 @@ export class TtsController {
         voice: voice.id,
       };
     } finally {
-      this.synthesizing = false;
-      // The Python worker may still be writing this sentence: wait for it to
-      // acknowledge the cancel (bounded) before removing its output directory.
-      await this.awaitWorkerIdle();
-      rmSync(outDir, { recursive: true, force: true });
+      // The worker may still be writing this run's last sentence: wait for the
+      // cancel it was sent (bounded by the worker) before its directory goes.
+      await this.settleRun(run, audio.worker);
+      rmSync(audio.outDir, { recursive: true, force: true });
     }
   }
 
-  /** Send a cancel now, without making the caller wait for the worker. */
-  private requestWorkerCancel(): Promise<void> {
-    const worker = this.worker;
-    if (worker === null) return Promise.resolve();
-    const pending = worker.cancel();
-    this.pendingCancel = pending;
-    return pending;
+  /**
+   * The run's source: synthesize piece by piece, hold the first `lookahead`
+   * sentences so playback starts with a buffer, then yield them in order.
+   *
+   * Every loop asks the run first, and the player closes this generator on every
+   * exit path, so a cancelled run never asks the worker for another piece.
+   */
+  private async *tracks(run: SpeakRun, audio: RunAudio): AsyncGenerator<Track> {
+    const buffered: string[] = [];
+    let firstSoundSent = false;
+
+    for (const [index, piece] of audio.pieces.entries()) {
+      if (!run.active) return;
+      const outDir = this.pieceDir(audio.outDir, index);
+      for await (const sentence of audio.worker.synthesize({
+        text: piece,
+        voiceId: audio.voice.id,
+        voicePath: audio.voicePath,
+        outDir,
+        lengthScale: audio.settings.lengthScale,
+      })) {
+        if (!run.active) return;
+        if (!firstSoundSent && buffered.length + 1 < audio.settings.lookahead) {
+          buffered.push(sentence.path);
+          continue;
+        }
+        firstSoundSent = true;
+        while (buffered.length > 0) {
+          const path = buffered.shift();
+          if (path !== undefined) yield { kind: "wav-file", path };
+        }
+        yield { kind: "wav-file", path: sentence.path };
+      }
+    }
+
+    while (buffered.length > 0) {
+      if (!run.active) return;
+      const path = buffered.shift();
+      if (path !== undefined) yield { kind: "wav-file", path };
+    }
   }
 
-  /** Let the worker settle before its temp files are removed. */
-  private async awaitWorkerIdle(): Promise<void> {
-    const pending = this.pendingCancel ?? this.worker?.cancel() ?? null;
-    this.pendingCancel = null;
-    if (pending !== null) await pending;
+  /** One directory per piece: files of two requests would otherwise collide. */
+  private pieceDir(outDir: string, index: number): string {
+    const directory = join(outDir, `p${index}`);
+    mkdirSync(directory, { recursive: true });
+    return directory;
+  }
+
+  /** Cancel the run in flight: set its one flag, then act on it once. */
+  private cancelRun(run: SpeakRun): void {
+    if (!run.active) return;
+    run.cancel();
+    this.player?.stop();
+    const worker = this.worker;
+    if (worker !== null) run.trackCancel(worker.cancel());
+  }
+
+  /**
+   * Let the worker settle before its files are removed: wait for the cancel the
+   * run already sent, or send one now when the run ended without a stop. A stop
+   * that lands while this waits queues another cancel, so the loop follows it.
+   */
+  private async settleRun(run: SpeakRun, worker: PiperWorker | null): Promise<void> {
+    let pending = run.takeCancel() ?? worker?.cancel() ?? null;
+    while (pending !== null) {
+      await pending;
+      pending = run.takeCancel();
+    }
+  }
+
+  /** Outcome of a run that must not continue, or null when it may go on. */
+  private blockedOutcome(run: SpeakRun, language: string, voice: string): SpeakOutcome | null {
+    if (this.disposed) return this.closedOutcome(language, voice);
+    if (!run.active) return this.stoppedOutcome(language, voice, 0);
+    return null;
+  }
+
+  private closedOutcome(language: string, voice: string): SpeakOutcome {
+    return { ok: false, message: CLOSED_MESSAGE, sentences: 0, language, voice };
+  }
+
+  /** Report a failed setup; nothing was started, so nothing is left behind. */
+  private setupFailedOutcome(run: SpeakRun, error: unknown, language: string, voice: string): SpeakOutcome {
+    const message = error instanceof Error ? error.message : String(error);
+    this.deps.debug?.(`speak setup failed: ${message}`);
+    const blocked = this.blockedOutcome(run, language, voice);
+    if (blocked !== null) return blocked;
+    return { ok: false, message: `Could not start reading: ${message}`, sentences: 0, language, voice };
   }
 
   /** Fallback: the operating system voice, one process for the whole text. */
-  private async speakWithSystemVoice(spoken: string, language: string): Promise<SpeakOutcome> {
+  private async speakWithSystemVoice(run: SpeakRun, spoken: string, language: string): Promise<SpeakOutcome> {
     const plan = systemPlayerPlan(language, this.platform);
     if (plan === null) {
       return { ok: false, message: `No system voice backend for platform ${this.platform}.`, sentences: 0, language, voice: "system" };
     }
-    if (this.stopRequested) return this.stoppedOutcome(language, "system");
+    const blocked = this.blockedOutcome(run, language, "system");
+    if (blocked !== null) return blocked;
 
-    const player = this.ensurePlayer(plan);
+    let player: SpeechPlayer;
+    try {
+      this.assertUsable();
+      player = this.ensurePlayer(plan);
+    } catch (error) {
+      return this.setupFailedOutcome(run, error, language, "system");
+    }
+
     const single = (async function* (): AsyncGenerator<Track> {
       yield { kind: "text", text: spoken };
     })();
@@ -413,7 +549,8 @@ export class TtsController {
     if (result.error !== undefined) {
       return { ok: false, message: `Playback failed: ${result.error}`, sentences: 0, language, voice: "system" };
     }
-    if (result.stopped) return { ok: true, message: "Stopped.", sentences: 0, language, voice: "system" };
+    if (this.disposed) return this.closedOutcome(language, "system");
+    if (result.stopped) return this.stoppedOutcome(language, "system", result.played);
     return { ok: true, message: `Read with the system voice${plan.note !== undefined ? ` (${plan.note})` : ""}.`, sentences: 1, language, voice: "system" };
   }
 
@@ -444,36 +581,39 @@ export class TtsController {
     return { ok: false, message: "Nothing is being read." };
   }
 
-  private stoppedOutcome(language: string, voice: string): SpeakOutcome {
-    return { ok: true, message: "Stopped.", sentences: 0, language, voice };
+  private stoppedOutcome(language: string, voice: string, sentences: number): SpeakOutcome {
+    return { ok: true, message: "Stopped.", sentences, language, voice };
   }
 
   stop(): { ok: boolean; message: string } {
-    const player = this.player;
+    const run = this.run;
     // A speak still probing the runtime has no player yet, but it is a run in
     // flight: stop must cancel it before it reaches the speaker.
-    const active =
-      this.speaking || this.synthesizing || (player !== null && player.getState() !== "idle");
+    const active = run !== null || (this.player !== null && this.player.getState() !== "idle");
     if (!active) return { ok: false, message: "Nothing is being read." };
 
-    this.stopRequested = true;
-    player?.stop();
-    void this.requestWorkerCancel();
+    if (run !== null) this.cancelRun(run);
+    else this.player?.stop();
     return { ok: true, message: "Stopped." };
   }
 
   get busy(): boolean {
-    return this.speaking || this.synthesizing || this.state !== "idle";
+    return this.run !== null || this.state !== "idle";
   }
 
-  /** Release every child process; safe to call more than once. */
+  /**
+   * Release every child process and close the session for good: a disposed
+   * controller creates nothing again, and a speak still in flight is cancelled
+   * so it cannot revive the player or the worker it was about to use.
+   */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const run = this.run;
+    if (run !== null) this.cancelRun(run);
     this.player?.stop();
     this.worker?.dispose();
-    this.speaking = false;
-    this.synthesizing = false;
-    this.stopRequested = false;
-    this.pendingCancel = null;
+    this.run = null;
     this.player = null;
     this.playerKey = null;
     this.worker = null;

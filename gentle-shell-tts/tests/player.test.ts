@@ -149,3 +149,101 @@ test("a failing player surfaces the error and stops the queue", async () => {
   assert.equal(result.played, 1);
   assert.equal(result.error, "pw-play exited with code 2");
 });
+
+/* --------------------------------------------------- source ownership (I3) */
+
+/**
+ * A source that records every close of its iterator, so the test can tell a
+ * released iterator from an abandoned one. `failAfter` makes `next()` throw
+ * once that many tracks were handed out.
+ */
+function trackedSource(tracks: Track[], options: { failAfter?: number } = {}) {
+  const closes: number[] = [];
+  let handedOut = 0;
+  const iterator: AsyncIterator<Track> = {
+    async next(): Promise<IteratorResult<Track>> {
+      if (options.failAfter !== undefined && handedOut >= options.failAfter) {
+        throw new Error("synthesizer failed");
+      }
+      const track = tracks[handedOut];
+      if (track === undefined) return { done: true, value: undefined };
+      handedOut += 1;
+      return { done: false, value: track };
+    },
+    async return(): Promise<IteratorResult<Track>> {
+      closes.push(handedOut);
+      return { done: true, value: undefined };
+    },
+  };
+  return { source: { [Symbol.asyncIterator]: (): AsyncIterator<Track> => iterator }, closes };
+}
+
+const wav = (name: string): Track => ({ kind: "wav-file", path: name });
+
+test("play closes the source iterator once the queue is exhausted", async () => {
+  const { player } = makePlayer([{}, {}]);
+  const { source, closes } = trackedSource([wav("a.wav"), wav("b.wav")]);
+
+  const result = await player.play(source);
+  await settle();
+
+  assert.equal(result.played, 2);
+  assert.deepEqual(closes, [2], "a finished source must still be closed once");
+});
+
+test("play closes the source iterator when stop ends the run", async () => {
+  const { player } = makePlayer([{ hold: true }]);
+  const { source, closes } = trackedSource([wav("a.wav"), wav("b.wav"), wav("c.wav")]);
+
+  const playback = player.play(source);
+  await settle();
+  player.stop();
+  const result = await playback;
+  await settle();
+
+  assert.equal(result.stopped, true);
+  assert.equal(closes.length, 1, "a stopped run must close the source exactly once");
+});
+
+test("play closes the source iterator when playback fails", async () => {
+  const { player } = makePlayer([{ exitCode: 2 }]);
+  const { source, closes } = trackedSource([wav("a.wav"), wav("b.wav")]);
+
+  const result = await player.play(source);
+  await settle();
+
+  assert.equal(result.error, "pw-play exited with code 2");
+  assert.equal(closes.length, 1, "a failed run must close the source exactly once");
+});
+
+test("play closes the source iterator when the source itself throws", async () => {
+  const { player } = makePlayer([{}, {}]);
+  const { source, closes } = trackedSource([wav("a.wav"), wav("b.wav")], { failAfter: 1 });
+
+  const result = await player.play(source);
+  await settle();
+
+  assert.equal(result.error, "synthesizer failed");
+  assert.equal(closes.length, 1, "a throwing source must still be closed exactly once");
+});
+
+test("the producing generator runs its own cleanup exactly once", async () => {
+  const { player } = makePlayer([{ hold: true }]);
+  const cleanups: number[] = [];
+  const generator = async function* (): AsyncGenerator<Track> {
+    try {
+      yield wav("a.wav");
+      yield wav("b.wav");
+    } finally {
+      cleanups.push(1);
+    }
+  };
+
+  const playback = player.play(generator());
+  await settle();
+  player.stop();
+  await playback;
+  await settle();
+
+  assert.deepEqual(cleanups, [1], "closing the iterator must run the generator's cleanup, and only once");
+});

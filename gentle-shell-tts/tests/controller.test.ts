@@ -80,6 +80,14 @@ class RecordingChild extends AutoExitChild {
   };
 }
 
+function tick(ms = 5): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * A gated player child: `holdPlayback` keeps every sentence playing until the
+ * test stops it, so the run stays in flight while the test acts on it.
+ */
 function fixture(
   options: {
     voiceInstalled?: boolean;
@@ -87,6 +95,10 @@ function fixture(
     holdPlayback?: boolean;
     platform?: NodeJS.Platform;
     worker?: object;
+    /** Used instead of `worker` so a test can fail the worker's construction. */
+    createWorker?: () => object;
+    /** Overrides the root of the run's temporary directory. */
+    tempDir?: () => string;
     resolvePlan?: () => AudioPlan | null;
     inspectSpawn?: (args: string[]) => void;
   } = {},
@@ -94,13 +106,18 @@ function fixture(
   const directory = mkdtempSync(join(tmpdir(), "tts-controller-"));
   const paths: TtsPaths = ttsPaths(directory, "/pkg/scripts/tts-worker.py");
   const worker = new FakeWorker();
+  const workerDeps =
+    options.createWorker === undefined
+      ? { worker: (options.worker ?? worker) as never }
+      : { createWorker: options.createWorker as never };
   const spawned: Array<{ command: string; args: string[]; env: NodeJS.ProcessEnv; stdin: boolean }> = [];
   const children: RecordingChild[] = [];
   const probe = options.runtimeInstalled;
   const controller = new TtsController({
     paths,
     platform: options.platform ?? "linux",
-    worker: (options.worker ?? worker) as never,
+    ...workerDeps,
+    ...(options.tempDir === undefined ? {} : { tempDir: options.tempDir }),
     runtimeInstalled: typeof probe === "function" ? probe : async () => probe !== false,
     voiceInstalled: () => options.voiceInstalled !== false,
     resolvePlan: options.resolvePlan ?? (() => plan),
@@ -268,6 +285,24 @@ test("pause without playback says so", () => {
     assert.deepEqual(controller.pause(), { ok: false, message: "Nothing is being read." });
     assert.deepEqual(controller.resume(), { ok: false, message: "Playback is not paused." });
     assert.deepEqual(controller.stop(), { ok: false, message: "Nothing is being read." });
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a stopped run reports the pieces it actually played", async () => {
+  const { directory, controller } = fixture({ holdPlayback: true });
+
+  try {
+    const playback = controller.speak("Una. Dos. Tres. Cuatro.", settings);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    controller.stop();
+    const outcome = await playback;
+
+    assert.equal(outcome.message, "Stopped.");
+    assert.equal(outcome.sentences, 1, "the piece that played must be counted");
   } finally {
     controller.dispose();
     rmSync(directory, { recursive: true, force: true });
@@ -500,6 +535,274 @@ test("stop still ends a run split into several pieces", async () => {
     assert.equal(controller.busy, false, "a stopped run must free the controller");
     assert.equal(spawned.length < pieces.length, true, "stop must end the run early");
     assert.equal(worker.cancelled, true, "stop must cancel the worker");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------- preserved public behaviour (PRESERVE) */
+
+test("the played-count message is unchanged", async () => {
+  const { directory, controller } = fixture();
+
+  try {
+    const outcome = await controller.speak("Uno. Dos.", settings);
+
+    assert.equal(outcome.message, "Read 2 sentence(s) with es_MX-claude-high.");
+    assert.equal(outcome.sentences, 2);
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("busy reports the run in flight and the idle controller", async () => {
+  const { directory, controller } = fixture({ holdPlayback: true });
+
+  try {
+    assert.equal(controller.busy, false, "an untouched controller is idle");
+    const playback = controller.speak("Una. Dos.", { ...settings, lookahead: 1 });
+    await tick(20);
+    assert.equal(controller.busy, true, "a run in flight is busy");
+
+    controller.stop();
+    await playback;
+    assert.equal(controller.busy, false, "a finished run frees the controller");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------- run lifecycle (I1-I5) */
+
+/**
+ * A worker that imitates the Python worker's cancellation: a cancelled request
+ * ends its stream without an error, so only the run decides whether another
+ * piece is asked for. Every request waits at a gate, so a test can stop the run
+ * while a request is in flight.
+ */
+class PieceWorker extends FakeWorker {
+  readonly started: SynthesizeRequest[] = [];
+  private gates: Array<() => void> = [];
+
+  override async *synthesize(request: SynthesizeRequest): AsyncGenerator<WorkerSentence> {
+    this.started.push(request);
+    await new Promise<void>((resolve) => this.gates.push(resolve));
+    if (this.cancelled) return;
+    const path = join(request.outDir, "s0.wav");
+    writeFileSync(path, "RIFF");
+    yield { index: 0, path, durationMs: 120 };
+  }
+
+  override cancel(): Promise<void> {
+    this.cancelled = true;
+    return Promise.resolve();
+  }
+
+  /** Release every request waiting at a gate. */
+  open(): void {
+    const gates = this.gates;
+    this.gates = [];
+    for (const gate of gates) gate();
+  }
+}
+
+test("dispose during the readiness probe closes the run and creates nothing", async () => {
+  let answerProbe: (ready: boolean) => void = () => {};
+  const probe = new Promise<boolean>((resolve) => {
+    answerProbe = resolve;
+  });
+  const worker = new FakeWorker();
+  let created = 0;
+  const { directory, spawned, controller } = fixture({
+    runtimeInstalled: () => probe,
+    createWorker: () => {
+      created += 1;
+      return worker;
+    },
+  });
+
+  try {
+    const speaking = controller.speak("Una. Dos.", settings);
+    await tick();
+
+    controller.dispose();
+    answerProbe(true);
+    const outcome = await speaking;
+
+    assert.equal(outcome.ok, false, "a speak that outlived its session must fail");
+    assert.match(outcome.message, /session is closed/, "it must say the session is closed");
+    assert.equal(created, 0, "a disposed controller must not create a worker");
+    assert.equal(worker.requests.length, 0, "no synthesis may start after dispose");
+    assert.equal(spawned.length, 0, "no player may start after dispose");
+    assert.equal(controller.busy, false, "the failed speak must free the controller");
+
+    const later = await controller.speak("Tres.", settings);
+    assert.equal(later.ok, false, "a disposed controller stays closed");
+    assert.match(later.message, /session is closed/);
+    assert.equal(spawned.length, 0);
+    assert.equal(created, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a stopped run never asks the worker for another piece", async () => {
+  const worker = new PieceWorker();
+  const { directory, controller } = fixture({ holdPlayback: true, worker });
+
+  try {
+    // Lookahead 1: the run pulls the next piece while the current one plays.
+    const playback = controller.speak("Uno. Dos. Tres.", { ...settings, lookahead: 1 });
+    await tick(20);
+    assert.equal(worker.started.length, 1, "the first piece must be in flight");
+
+    worker.open();
+    await tick(10);
+    assert.equal(worker.started.length, 2, "the run must pull the second piece while the first plays");
+
+    const stopped = controller.stop();
+    const requestedAtStop = worker.started.length;
+    assert.deepEqual(stopped, { ok: true, message: "Stopped." });
+
+    // The in-flight request ends the way the Python worker's cancel ends it.
+    worker.open();
+    const outcome = await playback;
+
+    assert.equal(outcome.message, "Stopped.");
+    assert.equal(
+      worker.started.length,
+      requestedAtStop,
+      "after stop returns the run must not ask the worker for another piece",
+    );
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/** A worker that is still writing until the test acknowledges its cancel. */
+class AckWorker extends FakeWorker {
+  outDir = "";
+  cancels = 0;
+  readonly dirExistedAtAck: boolean[] = [];
+  private release: (() => void) | null = null;
+  private readonly never = new Promise<void>(() => {});
+
+  override async *synthesize(request: SynthesizeRequest): AsyncGenerator<WorkerSentence> {
+    this.outDir = request.outDir;
+    const path = join(request.outDir, "s0.wav");
+    writeFileSync(path, "RIFF");
+    yield { index: 0, path, durationMs: 120 };
+    // Still writing the next sentence when the run is disposed.
+    await this.never;
+    yield { index: 1, path: join(request.outDir, "s1.wav"), durationMs: 120 };
+  }
+
+  override cancel(): Promise<void> {
+    this.cancels += 1;
+    return new Promise<void>((resolve) => {
+      this.release = () => {
+        this.dirExistedAtAck.push(existsSync(this.outDir));
+        resolve();
+      };
+    });
+  }
+
+  ack(): void {
+    this.release?.();
+  }
+
+  override dispose(): void {
+    // nothing to release in the fake
+  }
+}
+
+test("dispose keeps the run directory until the worker acknowledges the cancel", async () => {
+  const worker = new AckWorker();
+  const { directory, controller } = fixture({ holdPlayback: true, worker });
+
+  try {
+    const playback = controller.speak("Una. Dos.", { ...settings, lookahead: 1 });
+    await tick();
+    assert.equal(existsSync(worker.outDir), true);
+
+    controller.dispose();
+    assert.equal(worker.cancels, 1, "dispose must cancel the run's worker request");
+
+    await tick(20);
+    assert.equal(
+      existsSync(worker.outDir),
+      true,
+      "the directory must survive until the worker acknowledges the cancel",
+    );
+
+    worker.ack();
+    const outcome = await playback;
+
+    assert.deepEqual(worker.dirExistedAtAck, [true], "the directory must still exist while the worker may write it");
+    assert.equal(existsSync(worker.outDir), false, "the directory goes once the worker settled");
+    assert.equal(outcome.ok, false, "a disposed run must not report a normal reading");
+    assert.match(outcome.message, /session is closed/);
+    assert.equal(controller.busy, false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failing temporary directory leaves the controller idle", async () => {
+  let failing = true;
+  const { directory, spawned, controller } = fixture({
+    tempDir: () => {
+      if (failing) throw new Error("no temporary space left");
+      return tmpdir();
+    },
+  });
+
+  try {
+    const failed = await controller.speak("Uno. Dos.", settings);
+
+    assert.equal(failed.ok, false, "a run that cannot set up must report it");
+    assert.match(failed.message, /no temporary space left/);
+    assert.equal(spawned.length, 0, "a failed setup must not start playback");
+    assert.equal(controller.busy, false, "a failed setup must leave the controller idle");
+    assert.deepEqual(controller.stop(), { ok: false, message: "Nothing is being read." });
+
+    failing = false;
+    const outcome = await controller.speak("Uno. Dos.", settings);
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.equal(outcome.sentences, 2, "a later speak must run normally");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failing worker construction leaves the controller idle", async () => {
+  const worker = new FakeWorker();
+  let failing = true;
+  const { directory, spawned, controller } = fixture({
+    createWorker: () => {
+      if (failing) throw new Error("the worker cannot start");
+      return worker;
+    },
+  });
+
+  try {
+    const failed = await controller.speak("Uno.", settings);
+
+    assert.equal(failed.ok, false, "a run whose worker cannot start must report it");
+    assert.match(failed.message, /the worker cannot start/);
+    assert.equal(spawned.length, 0, "a failed setup must not start playback");
+    assert.equal(controller.busy, false, "a failed setup must leave the controller idle");
+    assert.deepEqual(controller.stop(), { ok: false, message: "Nothing is being read." });
+
+    failing = false;
+    const outcome = await controller.speak("Uno.", settings);
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.equal(outcome.sentences, 1, "a later speak must run normally");
   } finally {
     controller.dispose();
     rmSync(directory, { recursive: true, force: true });
