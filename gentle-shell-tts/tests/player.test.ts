@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -246,4 +247,32 @@ test("the producing generator runs its own cleanup exactly once", async () => {
   await settle();
 
   assert.deepEqual(cleanups, [1], "closing the iterator must run the generator's cleanup, and only once");
+});
+
+/* ------------------------------------------- answer on stdin (D3) */
+
+/** A stdin stream like the one `spd-say -e` gets: it can fail. */
+function fakeStdin(): EventEmitter & { write(chunk: string): boolean; end(): void } {
+  return Object.assign(new EventEmitter(), { write: (_chunk: string): boolean => true, end: (): void => {} });
+}
+
+test("a player whose stdin fails resolves with an error instead of throwing", async () => {
+  const stdin = fakeStdin();
+  const player = new SpeechPlayer({
+    player: { command: "spd-say", args: ["-w", "-e"], signalControl: false, textDelivery: { kind: "stdin" } },
+    env: {},
+    spawnPlayback: (): ChildHandle => {
+      // The player exits before reading the answer, so the write reports EPIPE.
+      setTimeout(() => stdin.emit("error", new Error("write EPIPE")), 0);
+      return { stdin, kill: () => true, once: () => undefined };
+    },
+  });
+  async function* text(): AsyncGenerator<Track> {
+    yield { kind: "text", text: "Hola." };
+  }
+
+  const result = await player.play(text());
+
+  assert.equal(result.error, "write EPIPE", "the failed write must be a playback error, not a crash");
+  assert.equal(player.getState(), "idle");
 });

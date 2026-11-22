@@ -17,19 +17,20 @@ class FakeChild extends EventEmitter {
   readonly stderr = new PassThrough();
   readonly requests: string[] = [];
   readonly signals: string[] = [];
-  readonly stdin: { write: (line: string) => boolean };
+  /** A stream, so a test can emit the `error` a dead worker's stdin raises. */
+  readonly stdin: EventEmitter & { write: (line: string) => boolean };
   onRequest: ((child: FakeChild, requestId: string) => void) | null = null;
 
   constructor() {
     super();
-    this.stdin = {
-      write: (line: string) => {
+    this.stdin = Object.assign(new EventEmitter(), {
+      write: (line: string): boolean => {
         this.requests.push(line);
         const parsed = JSON.parse(line) as { id: string; event?: string };
         if (parsed.event === undefined) this.onRequest?.(this, parsed.id);
         return true;
       },
-    };
+    });
   }
 
   emitEvent(payload: WorkerEventPayload): void {
@@ -302,6 +303,48 @@ test("a pull after a terminal path rejects promptly instead of waiting forever",
     } finally {
       worker.dispose();
     }
+  }
+});
+
+test("closing the generator early releases its request instead of waiting for the timeout", { timeout: 3000 }, async () => {
+  const child = new FakeChild();
+  const worker = workerWith(child, 20);
+
+  try {
+    const { generator } = await pullFirstSentence(worker, child);
+    // Playback was stopped while a WAV was playing: the consumer just closes.
+    await generator.return(null);
+
+    await worker.cancel();
+
+    assert.deepEqual(child.signals, [], "a closed generator must not let the cancel timeout kill the worker");
+    assert.match(child.requests.at(-1) ?? "", /"cancel"/, "the abandoned request must be cancelled, not left running");
+  } finally {
+    worker.dispose();
+  }
+});
+
+test("a stdin error fails the in-flight request and the next one starts a fresh worker", { timeout: 3000 }, async () => {
+  const children: FakeChild[] = [];
+  const worker = workerWith(undefined, 2000, () => {
+    children.push(new FakeChild());
+    return children.at(-1) as never;
+  });
+
+  try {
+    const pull = worker.synthesize(request).next();
+    // The worker died between requests, so the write reports EPIPE on stdin.
+    (children[0] as FakeChild).stdin.emit("error", new Error("write EPIPE"));
+    await assert.rejects(pull, /write EPIPE/, "the request must fail instead of crashing the host");
+
+    const next = worker.synthesize(request).next();
+    await nextTick();
+    assert.equal(children.length, 2, "the next request must start a fresh worker");
+    const fresh = children[1] as FakeChild;
+    fresh.emitEvent({ id: lastRequestId(fresh), event: "done", sentences: 0 });
+    await next;
+  } finally {
+    worker.dispose();
   }
 });
 

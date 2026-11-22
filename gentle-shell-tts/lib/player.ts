@@ -26,7 +26,11 @@ export type Track =
 export type ChildHandle = {
   pid?: number;
   /** Present when the child was spawned with a writable stdin. */
-  stdin?: { write(chunk: string): unknown; end(): unknown } | null;
+  stdin?: {
+    write(chunk: string): unknown;
+    end(): unknown;
+    on?(event: "error", listener: (error: Error) => void): unknown;
+  } | null;
   kill(signal?: NodeJS.Signals): boolean;
   once(event: "exit" | "error", listener: (value?: unknown) => void): unknown;
 };
@@ -237,6 +241,13 @@ export class SpeechPlayer {
           finish(null, `${player.command} was not spawned with a stdin for the text`);
           return;
         }
+        // A player that exits before reading the answer (`say` killed, `spd-say`
+        // refusing the text) makes the write fail with EPIPE. The stream has no
+        // listener without this one, and that failure becomes an uncaught
+        // exception that takes the host down: report it as a playback error.
+        stdin.on?.("error", (error: Error) =>
+          finish(null, error instanceof Error ? error.message : String(error)),
+        );
         stdin.write(stdinText);
         stdin.end();
       }

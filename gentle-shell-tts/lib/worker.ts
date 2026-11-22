@@ -125,6 +125,15 @@ export class PiperWorker {
       this.failAll(error);
     });
     child.once("error", (error) => this.child === child && this.failAll(error));
+    // A worker that died between requests makes the next write fail with
+    // EPIPE. A stream without an error listener turns that into an uncaught
+    // exception that takes the host down, so fail the requests it affects and
+    // forget the child: the next request then starts a fresh worker. A spawner
+    // that hands back a minimal child has no stream to listen on.
+    child.stdin.on?.("error", (error: Error) => {
+      if (this.child !== child) return;
+      this.failAll(error);
+    });
 
     this.child = child;
     return child;
@@ -152,6 +161,8 @@ export class PiperWorker {
 
   /** Forget everything a finished, failed or abandoned request left behind. */
   private settle(id: string, reason = "tts worker abandoned the request"): void {
+    // Already terminal: keep the reason it settled with, and never cancel twice.
+    if (!this.activeIds.has(id)) return;
     this.terminalIds.set(id, new Error(reason));
     this.rejectWaiters(id, reason);
     this.activeIds.delete(id);
@@ -232,6 +243,13 @@ export class PiperWorker {
     return id;
   }
 
+  /** Ask the worker to abandon one request between sentences. */
+  private writeCancel(id: string): void {
+    const child = this.child;
+    if (child === null) return;
+    child.stdin.write(`${JSON.stringify({ id, event: "cancel" })}\n`);
+  }
+
   /**
    * Ask the worker to abandon a running request between sentences.
    *
@@ -244,9 +262,7 @@ export class PiperWorker {
     const pending = [...this.activeIds];
     if (child === null || pending.length === 0) return Promise.resolve();
 
-    for (const id of pending) {
-      child.stdin.write(`${JSON.stringify({ id, event: "cancel" })}\n`);
-    }
+    for (const id of pending) this.writeCancel(id);
     return this.whenIdle(pending);
   }
 
@@ -287,7 +303,21 @@ export class PiperWorker {
     request: SynthesizeRequest,
   ): AsyncGenerator<WorkerSentence, WorkerReady | null> {
     const id = this.send(request);
+    try {
+      return yield* this.stream(id);
+    } finally {
+      // Stopped playback closes the generator while the request is still
+      // running: asking the worker to abandon it here keeps the next cancel()
+      // from waiting out its timeout and killing the worker, which would throw
+      // the loaded model away on every stop. A request that already reached a
+      // terminal event is settled, so neither line runs again.
+      if (this.activeIds.has(id)) this.writeCancel(id);
+      this.settle(id);
+    }
+  }
 
+  /** Pull one request's events until a terminal one, yielding its sentences. */
+  private async *stream(id: string): AsyncGenerator<WorkerSentence, WorkerReady | null> {
     const first = await this.next(id);
     if (first.event === "error") {
       this.settle(id);

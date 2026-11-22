@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -325,4 +325,63 @@ test("a symlinked virtual environment directory is refused", async () => {
     /the virtual environment .* is not a private directory owned by this user/,
   );
   assert.deepEqual(calls, []);
+});
+
+/* ------------------------------------------------- partial download (D2) */
+
+/** Plant a path after the sweep that clears leftovers, before the write opens. */
+function plantingFetch(plant: () => void, modelBody: Buffer): typeof fetch {
+  const download = nodeStreamFetch(modelBody);
+  return (async (input: string | URL | Request) => {
+    if (!String(input).endsWith(".json")) plant();
+    return download(input);
+  }) as typeof fetch;
+}
+
+test("a voices directory another account can write never receives a download", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    mkdirSync(paths.voices, { recursive: true });
+    chmodSync(paths.voices, 0o777);
+    let fetched = 0;
+    const fetchImpl = (async () => {
+      fetched += 1;
+      throw new Error("an untrusted directory must be refused before the download");
+    }) as unknown as typeof fetch;
+
+    const voice = entry();
+    await assert.rejects(
+      installVoice({ paths, fetchImpl, run: noSpawnRun() }, voice),
+      /refusing to download into an untrusted directory: .* is not a private directory owned by this user/,
+    );
+    assert.equal(fetched, 0, "nothing may be fetched from an untrusted directory");
+    assert.equal(existsSync(voiceModelPath(paths.voices, voice.id)), false, "no file may be written");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a symlink planted at the partial path cannot make the installer write its target", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    mkdirSync(paths.voices, { recursive: true });
+    const voice = entry();
+    const victim = join(directory, "victim.txt");
+    writeFileSync(victim, "keep me intact\n", { mode: 0o600 });
+    const planted = `${voiceModelPath(paths.voices, voice.id)}.part-${process.pid}`;
+    // Planted during the download, after the sweep of leftovers already ran.
+    const fetchImpl = plantingFetch(() => symlinkSync(victim, planted), MODEL_BODY);
+
+    await assert.rejects(
+      installVoice({ paths, fetchImpl, run: noSpawnRun() }, voice),
+      /EEXIST/,
+      "an existing partial path must make the exclusive write fail",
+    );
+    assert.equal(readFileSync(victim, "utf8"), "keep me intact\n", "the link target must stay byte-identical");
+    assert.equal(existsSync(voiceModelPath(paths.voices, voice.id)), false, "the model must not be published");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

@@ -297,7 +297,10 @@ async function downloadVerified(
   // and hash in one async iterator that both stream flavours support, and drop
   // a partial file when the download is abandoned for any reason.
   const source = response.body as unknown as AsyncIterable<Uint8Array>;
-  const sink = createWriteStream(temporary, { mode: 0o644 });
+  // `wx` and an owner-only mode: the path is predictable, so a link or a file
+  // another account planted there must make the write fail instead of being
+  // followed into an arbitrary file of this user.
+  const sink = createWriteStream(temporary, { flags: "wx", mode: 0o600 });
 
   try {
     await pipeline(
@@ -363,6 +366,15 @@ export async function installVoice(deps: InstallDeps, voice: VoiceEntry): Promis
   const progress = deps.progress ?? (() => {});
 
   if (isVoiceInstalled(deps.paths, voice)) return false;
+
+  // The voices directory is where a planted entry turns the next download into
+  // a write somewhere else, so it must be ours and private before any write.
+  mkdirSync(deps.paths.voices, { recursive: true, mode: 0o700 });
+  if (!isPrivateDirectory(deps.paths.voices, currentUid(), deps.stat ?? statReal)) {
+    throw new Error(
+      `refusing to download into an untrusted directory: ${deps.paths.voices} is not a private directory owned by this user`,
+    );
+  }
 
   sweepPartialDownloads(deps.paths.voices);
 
