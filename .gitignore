@@ -1,0 +1,15 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+
+# Local TTS data (voices, virtualenv) is never committed
+gentle-shell-tts/**/venv/
+gentle-shell-tts/**/voices/
+*.onnx
+*.onnx.json
+*.wav
+
+# Logs and editor noise
+*.log
+.DS_Store

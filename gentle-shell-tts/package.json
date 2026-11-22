@@ -1,0 +1,27 @@
+{
+  "name": "gentle-shell-tts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read Gentle Shell and Pi answers aloud on demand, offline, in the language of the text",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "smoke": "node --experimental-strip-types scripts/smoke.ts"
+  },
+  "files": [
+    "extensions",
+    "lib",
+    "scripts/tts-worker.py",
+    "docs",
+    "README.md"
+  ]
+}
