@@ -311,7 +311,7 @@ test("D3: the pip step is binary-only and caches inside the TTS home", async () 
   try {
     await installRuntime({ paths, run, pythonCommand: "python3" });
 
-    const pip = calls.find((call) => call.args[0] === "install");
+    const pip = calls.find((call) => call.args.includes("pip"));
     assert.ok(pip !== undefined, "the pip install step must run");
     assert.equal(pip.args.includes("--only-binary=:all:"), true, "pip must be forced to use wheels");
     assert.equal(pip.args.includes("piper-tts==1.8.0"), true, "the piper version stays pinned");

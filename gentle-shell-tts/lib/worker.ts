@@ -117,13 +117,14 @@ export class PiperWorker {
     });
 
     child.once("exit", (code) => {
+      if (this.child !== child) return; // killed by us: already forgotten
       const detail = this.stderrLines.slice(-3).join(" | ");
       const error = new Error(
         `tts worker exited (${code === null ? "signal" : code})${detail.length > 0 ? `: ${detail}` : ""}`,
       );
       this.failAll(error);
     });
-    child.once("error", (error) => this.failAll(error));
+    child.once("error", (error) => this.child === child && this.failAll(error));
 
     this.child = child;
     return child;
@@ -257,6 +258,9 @@ export class PiperWorker {
         // No acknowledgement in time: fail the pending pull and forget the
         // request, so an abandoned id and its buffered events cannot leak.
         for (const id of pending) this.settle(id, "tts worker did not cancel in time");
+        // A wedged worker keeps synthesizing and queues every later request
+        // behind it for ever, so kill it instead of leaking it.
+        this.killChild();
         resolve();
       }, this.cancelTimeoutMs);
       timer.unref?.();
@@ -265,6 +269,14 @@ export class PiperWorker {
         resolve();
       });
     });
+  }
+
+  /** Kill the running child and forget it, so the next request starts fresh. */
+  private killChild(): void {
+    const child = this.child;
+    if (child === null) return;
+    this.child = null;
+    child.kill("SIGKILL");
   }
 
   /**
@@ -321,11 +333,7 @@ export class PiperWorker {
   /** Kill the worker; a later call restarts it. */
   dispose(): void {
     this.stopped = true;
-    const child = this.child;
-    this.child = null;
-    if (child !== null) {
-      child.kill("SIGKILL");
-    }
+    this.killChild();
     const disposed = new Error("tts worker was disposed");
     this.failure = disposed;
     for (const id of this.activeIds) this.terminalIds.set(id, disposed);

@@ -13,7 +13,7 @@ test("install targets the voice chosen for every configured language", () => {
 
   assert.deepEqual(
     english.map((voice) => voice.id),
-    ["en_US-lessac-medium"],
+    ["en_US-lessac-medium", "es_MX-claude-high"],
     "a chosen English voice must be reachable when the language is auto",
   );
 
@@ -30,7 +30,7 @@ test("install targets the voice chosen for every configured language", () => {
   );
 });
 
-test("install targets the fallback default when no voice is configured", () => {
+test("install targets every catalog language when the language is auto", () => {
   const targets = installTargets({
     ...DEFAULT_SETTINGS,
     language: "auto",
@@ -38,7 +38,7 @@ test("install targets the fallback default when no voice is configured", () => {
     voices: {},
   });
 
-  assert.deepEqual(targets.map((voice) => voice.id), ["es_MX-claude-high"]);
+  assert.deepEqual(targets.map((voice) => voice.id), ["en_US-lessac-medium", "es_MX-claude-high"], "auto may read any catalog language");
 });
 
 test("install targets the explicit language even without a configured voice", () => {

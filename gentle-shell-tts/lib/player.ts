@@ -89,24 +89,34 @@ export class SpeechPlayer {
   /**
    * Play every track the source yields, in order.
    *
-   * The source is consumed lazily, so synthesis keeps one lookahead ahead of the
-   * speaker instead of blocking the whole answer. Resolves when the queue is
-   * exhausted, stopped, cancelled or failed; it never throws.
+   * The next `lookahead` tracks are requested from the source before the current
+   * one plays, so a source that synthesizes as it is pulled keeps working while
+   * the speaker is busy: pulling one track at a time synthesized the rest only
+   * after the previous audio had ended. Resolves when the queue is exhausted,
+   * stopped, cancelled or failed; it never throws.
    */
-  async play(tracks: AsyncIterable<Track>): Promise<PlayResult> {
+  async play(tracks: AsyncIterable<Track>, lookahead = 1): Promise<PlayResult> {
     this.cancelled = false;
     let played = 0;
     let error: string | undefined;
     let signalUnsupported: boolean | undefined;
+    const source = tracks[Symbol.asyncIterator]();
+    const ahead: Array<Promise<IteratorResult<Track>>> = [];
+    const fill = (): void => {
+      for (let index = ahead.length; index < Math.max(1, lookahead); index += 1) ahead.push(source.next());
+    };
 
     try {
-      for await (const track of tracks) {
-        if (this.cancelled) break;
+      fill();
+      while (ahead.length > 0) {
+        const step = (await ahead.shift()) as IteratorResult<Track>;
+        if (step.done === true || this.cancelled) break;
 
         await this.waitWhilePaused();
         if (this.cancelled) break;
 
-        const failure = await this.playTrack(track);
+        fill();
+        const failure = await this.playTrack(step.value);
         played += 1;
         if (failure.kind === "error") {
           error = failure.message;
@@ -117,6 +127,9 @@ export class SpeechPlayer {
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
     } finally {
+      // Requests left ahead of a stopped or failed run are abandoned here; the
+      // source rejects them when its worker is cancelled.
+      for (const pending of ahead) void pending.catch(() => {});
       this.child = null;
       this.setState("idle");
       this.resumeWaiters = [];

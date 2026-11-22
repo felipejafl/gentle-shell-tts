@@ -356,7 +356,7 @@ export class TtsController {
     };
 
     try {
-      const result = await player.play(tracks());
+      const result = await player.play(tracks(), settings.lookahead);
 
       if (result.error !== undefined) {
         return { ok: false, message: `Playback failed: ${result.error}`, sentences: pieces.length, language, voice: voice.id };

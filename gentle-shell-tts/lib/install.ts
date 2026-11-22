@@ -29,7 +29,7 @@ export type RunResult = {
 export type RunFn = (
   command: string,
   args: string[],
-  options?: { env?: NodeJS.ProcessEnv; onLine?: (line: string) => void },
+  options?: { env?: NodeJS.ProcessEnv; cwd?: string; onLine?: (line: string) => void },
 ) => Promise<RunResult>;
 
 export type InstallDeps = {
@@ -56,7 +56,7 @@ export type InstallMarker = {
 /** Run one command, streaming stdout and stderr lines to `onLine`. */
 export const runCommand: RunFn = (command, args, options = {}) =>
   new Promise<RunResult>((resolve, reject) => {
-    const child = spawn(command, args, { env: options.env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { env: options.env ?? process.env, cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
 
@@ -103,6 +103,9 @@ function writeJsonAtomically(path: string, value: unknown): void {
   }
 }
 
+// `-I` plus a working directory outside the repository: else the current
+// directory is on `sys.path` and a `piper.py` beside the source would run as us.
+
 /** True when the virtual environment already has an importable `piper`. */
 export async function isRuntimeInstalled(
   paths: TtsPaths,
@@ -111,7 +114,7 @@ export async function isRuntimeInstalled(
 ): Promise<boolean> {
   if (stat(paths.venvPython) === null) return false;
   assertTrustedExecutable(paths, paths.venvPython, "an interpreter", stat);
-  return run(paths.venvPython, ["-c", "import piper, onnxruntime"])
+  return run(paths.venvPython, ["-I", "-c", "import piper, onnxruntime"], { cwd: paths.home })
     .then((result) => result.code === 0)
     .catch(() => false);
 }
@@ -193,7 +196,8 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
 
   if (!existsSync(deps.paths.venvPython)) {
     progress(`Creating Python environment in ${join(deps.paths.home, "venv")}`);
-    const created = await run(python, ["-m", "venv", join(deps.paths.home, "venv")], {
+    const created = await run(python, ["-I", "-m", "venv", join(deps.paths.home, "venv")], {
+      cwd: deps.paths.home,
       onLine: (line) => progress(line),
     });
     if (created.code !== 0) {
@@ -216,9 +220,12 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
   mkdirSync(pipCache, { recursive: true });
   const installed = await runVenvExecutable(
     deps.paths,
-    deps.paths.venvPip,
-    "pip",
+    deps.paths.venvPython,
+    "an interpreter",
     [
+      "-I",
+      "-m",
+      "pip",
       "install",
       "--disable-pip-version-check",
       "--no-input",
@@ -229,6 +236,7 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
     stat,
     {
       env: { ...(deps.env ?? process.env), PIP_NO_CACHE_DIR: "1", XDG_CACHE_HOME: pipCache },
+      cwd: deps.paths.home,
       onLine: (line) => progress(line),
     },
   );
@@ -240,9 +248,10 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
     deps.paths,
     deps.paths.venvPython,
     "an interpreter",
-    ["-c", "import piper, onnxruntime"],
+    ["-I", "-c", "import piper, onnxruntime"],
     run,
     stat,
+    { cwd: deps.paths.home },
   );
   if (check.code !== 0) {
     throw new Error(`installed piper is not importable: ${check.stderr.trim()}`);

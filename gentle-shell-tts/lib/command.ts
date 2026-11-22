@@ -57,13 +57,16 @@ export type VoiceInstallResult = {
  * A configured voice is reachable only when its own language is installed, so
  * one target is derived per configured language instead of the fallback alone:
  * choosing English while the language is `auto` used to download Spanish. With
- * nothing configured, the effective language decides: the explicit one when the
- * user picked it, otherwise the fallback, whose catalog default is installed.
+ * `auto` the reader may pick any catalog language, so every one of them is a
+ * target: anything less leaves the selected voice missing for ever.
  */
 export function installTargets(settings: TtsSettings): VoiceEntry[] {
   const languages = new Set(Object.keys(settings.voices));
-  if (settings.language !== "auto") languages.add(settings.language);
-  if (languages.size === 0) languages.add(settings.fallbackLanguage);
+  if (settings.language === "auto") {
+    for (const voice of VOICE_CATALOG) languages.add(voice.language);
+  } else {
+    languages.add(settings.language);
+  }
 
   const targets: VoiceEntry[] = [];
   for (const language of [...languages].sort()) {

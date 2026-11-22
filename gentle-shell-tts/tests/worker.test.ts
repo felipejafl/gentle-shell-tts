@@ -16,6 +16,7 @@ class FakeChild extends EventEmitter {
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
   readonly requests: string[] = [];
+  readonly signals: string[] = [];
   readonly stdin: { write: (line: string) => boolean };
   onRequest: ((child: FakeChild, requestId: string) => void) | null = null;
 
@@ -35,7 +36,8 @@ class FakeChild extends EventEmitter {
     this.stdout.write(`${JSON.stringify(payload)}\n`);
   }
 
-  kill(): boolean {
+  kill(signal?: NodeJS.Signals): boolean {
+    this.signals.push(signal ?? "SIGTERM");
     return true;
   }
 }
@@ -48,12 +50,12 @@ const request: SynthesizeRequest = {
   lengthScale: 1,
 };
 
-function workerWith(child: FakeChild, cancelTimeoutMs = 2000): PiperWorker {
+function workerWith(child?: FakeChild, cancelTimeoutMs = 2000, spawn = () => child as never): PiperWorker {
   return new PiperWorker({
     scriptPath: "/pkg/scripts/tts-worker.py",
     pythonPath: "/venv/bin/python",
     env: {},
-    spawn: () => child as never,
+    spawn,
     cancelTimeoutMs,
   });
 }
@@ -181,6 +183,30 @@ test("dispose and a cancel timeout reject the pending pull instead of hanging", 
     } finally {
       worker.dispose();
     }
+  }
+});
+
+test("a cancel timeout kills the wedged worker so the next request starts fresh", { timeout: 3000 }, async () => {
+  const children: FakeChild[] = [];
+  const worker = workerWith(undefined, 20, () => {
+    children.push(new FakeChild());
+    return children.at(-1) as never;
+  });
+
+  try {
+    const pull = worker.synthesize(request).next();
+    await worker.cancel();
+    await assert.rejects(pull, /tts worker did not cancel in time/, "the in-flight speak must fail, not hang");
+    assert.deepEqual(children[0]?.signals, ["SIGKILL"], "a worker that ignores the cancel must be killed");
+
+    const first = worker.synthesize(request).next();
+    await nextTick();
+    assert.equal(children.length, 2, "the next request must start a fresh worker");
+    const child = children[1] as FakeChild;
+    child.emitEvent({ id: lastRequestId(child), event: "done", sentences: 0 });
+    await first;
+  } finally {
+    worker.dispose();
   }
 });
 

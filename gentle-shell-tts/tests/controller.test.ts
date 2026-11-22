@@ -459,6 +459,30 @@ test("split pieces play in the order they were synthesized", async () => {
   }
 });
 
+/** A worker slow enough that later pieces are only ready if synthesis runs ahead. */
+class SlowWorker extends FakeWorker {
+  override async *synthesize(request: SynthesizeRequest): AsyncGenerator<WorkerSentence> {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    yield* super.synthesize(request);
+  }
+}
+
+test("synthesis keeps running while the current piece plays", { timeout: 5000 }, async () => {
+  const worker = new SlowWorker();
+  const { directory, spawned, controller } = fixture({ holdPlayback: true, worker });
+  try {
+    const playback = controller.speak("Uno. Dos. Tres.", { ...settings, lookahead: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(worker.requests.length >= 2, true, "the second piece must be synthesized while the first plays");
+    assert.equal(spawned.length, 1, "the piece playing is the only one that may have started");
+    controller.stop();
+    assert.equal((await playback).message, "Stopped.");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("stop still ends a run split into several pieces", async () => {
   const { directory, worker, spawned, controller } = fixture({ holdPlayback: true });
   const pieces = piecesOf(UNPUNCTUATED, 40);

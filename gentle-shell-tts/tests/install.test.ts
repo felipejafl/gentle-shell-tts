@@ -6,7 +6,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 
-import { readInstallMarker, installVoice, isRuntimeInstalled, type RunFn } from "../lib/install.ts";
+import { readInstallMarker, installRuntime, installVoice, isRuntimeInstalled, type RunFn } from "../lib/install.ts";
 import { ttsPaths, voiceConfigPath, voiceModelPath, type TtsPaths } from "../lib/home.ts";
 import type { VoiceEntry } from "../lib/voice-catalog.ts";
 
@@ -198,7 +198,28 @@ test("a private, owned interpreter with an owned home is probed once", async () 
   const installed = await isRuntimeInstalled(paths, run, fakeStat(trustedLayout(paths, uid)));
 
   assert.equal(installed, true);
-  assert.deepEqual(calls, [[paths.venvPython, "-c", "import piper, onnxruntime"]]);
+  assert.deepEqual(calls, [[paths.venvPython, "-I", "-c", "import piper, onnxruntime"]]);
+});
+
+test("every venv and pip step runs isolated, outside the repository", async () => {
+  const { directory, paths } = scratch();
+  const seen: Array<{ command: string; args: string[]; cwd?: string }> = [];
+  const run: RunFn = async (command, args, options) => {
+    seen.push({ command, args, cwd: options?.cwd });
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  try {
+    await isRuntimeInstalled(paths, run, fakeStat(trustedLayout(paths, userInfo().uid)));
+    await installRuntime({ paths, run });
+    assert.equal(seen.length, 4, "the probe, the venv, pip and the post-install check must run");
+    for (const call of seen) {
+      assert.ok(call.args.includes("-I"), `${call.command} must not import a piper.py from the repository`);
+      assert.equal(call.cwd, paths.home, `${call.command} must run outside the repository`);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("an absent interpreter is not installed, and nothing is spawned", async () => {
@@ -243,7 +264,7 @@ test("a symlinked interpreter owned by the user is accepted even when its target
       true,
       "a user-owned link to the system interpreter must be trusted",
     );
-    assert.deepEqual(calls, [[paths.venvPython, "-c", "import piper, onnxruntime"]]);
+    assert.deepEqual(calls, [[paths.venvPython, "-I", "-c", "import piper, onnxruntime"]]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -258,7 +279,7 @@ test("a user-owned private directory with a regular interpreter is accepted", as
 
     const { calls, run } = recordingRun();
     assert.equal(await isRuntimeInstalled(paths, run), true);
-    assert.deepEqual(calls, [[paths.venvPython, "-c", "import piper, onnxruntime"]]);
+    assert.deepEqual(calls, [[paths.venvPython, "-I", "-c", "import piper, onnxruntime"]]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
