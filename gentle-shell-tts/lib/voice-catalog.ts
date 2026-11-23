@@ -153,6 +153,13 @@ export function defaultVoiceFor(
   )[0];
 }
 
+/** The catalog's best voice overall, for a language the catalog cannot read. */
+export function bestCatalogVoice(): VoiceEntry | null {
+  return [...VOICE_CATALOG].sort(
+    (left, right) => QUALITY_RANK[right.quality] - QUALITY_RANK[left.quality],
+  )[0] ?? null;
+}
+
 /** Languages the neural backend can read today. */
 export function supportedLanguages(): string[] {
   return [...new Set(VOICE_CATALOG.map((entry) => entry.language))].sort();

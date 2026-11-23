@@ -5,12 +5,15 @@
  * `schema` field, a tolerant parser that never throws on malformed input, and
  * an atomic write with owner-only permissions.
  */
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { currentUid, isPrivateDirectory, statReal, type StatFn } from "./trust.ts";
+import { currentUid, isPrivateDirectory, isPrivateFile, statReal, type StatFn } from "./trust.ts";
 
 export const TTS_SETTINGS_SCHEMA = "gentle-shell-tts.settings/v1";
+
+/** Largest settings file accepted; a real one is a few kilobytes. */
+export const MAX_SETTINGS_BYTES = 64 * 1024;
 
 export type TtsBackend = "piper" | "system";
 
@@ -96,10 +99,38 @@ export function parseSettings(raw: unknown): TtsSettings {
   };
 }
 
-/** Read settings; a missing or malformed file yields the defaults. */
-export function readSettings(path: string): TtsSettings {
+/** Injected so a test can read as another account without a real one. */
+export type ReadSettingsDeps = {
+  stat?: StatFn;
+  uid?: number;
+};
+
+/** Read at most `MAX_SETTINGS_BYTES`, so a device or a huge file is never consumed. */
+function readBounded(path: string): string {
+  const buffer = Buffer.alloc(MAX_SETTINGS_BYTES + 1);
+  const descriptor = openSync(path, "r");
   try {
-    return parseSettings(JSON.parse(readFileSync(path, "utf8")));
+    const bytes = readSync(descriptor, buffer, 0, buffer.length, 0);
+    if (bytes > MAX_SETTINGS_BYTES) throw new Error(`${path} is larger than ${MAX_SETTINGS_BYTES} bytes`);
+    return buffer.toString("utf8", 0, bytes);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+/**
+ * Read settings; a missing, untrusted, oversized or malformed file yields the
+ * defaults. The directory must be private before anything is looked at: a
+ * shared home would let another account point the path at a file of its own.
+ */
+export function readSettings(path: string, deps: ReadSettingsDeps = {}): TtsSettings {
+  const stat = deps.stat ?? statReal;
+  const uid = deps.uid ?? currentUid();
+  try {
+    if (!isPrivateDirectory(dirname(path), uid, stat) || !isPrivateFile(path, uid, stat)) {
+      return { ...DEFAULT_SETTINGS };
+    }
+    return parseSettings(JSON.parse(readBounded(path)));
   } catch {
     return { ...DEFAULT_SETTINGS };
   }

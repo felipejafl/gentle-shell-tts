@@ -15,7 +15,7 @@ import {
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
-import { DEFAULT_SETTINGS, parseSettings, readSettings, writeSettings } from "../lib/settings.ts";
+import { DEFAULT_SETTINGS, MAX_SETTINGS_BYTES, parseSettings, readSettings, writeSettings } from "../lib/settings.ts";
 import { resolveTtsHome, ttsPaths } from "../lib/home.ts";
 import { defaultVoiceFor, findVoice, voicesForLanguage } from "../lib/voice-catalog.ts";
 import { pickPlayer, playerCandidates, resolveAudioPlan, resolveRuntimeDir } from "../lib/audio.ts";
@@ -58,6 +58,40 @@ test("settings round-trip with owner-only permissions", () => {
 test("a missing settings file yields defaults", () => {
   const read = readSettings(join(tmpdir(), "tts-does-not-exist", "settings.json"));
   assert.deepEqual(read, DEFAULT_SETTINGS);
+});
+
+test("a link to an oversized settings file yields the defaults", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tts-settings-large-"));
+  const path = join(directory, "settings.json");
+  const big = join(directory, "big.json");
+
+  try {
+    const padding = "x".repeat(MAX_SETTINGS_BYTES);
+    writeFileSync(big, `{"backend":"system","padding":"${padding}"}`, { mode: 0o600 });
+    symlinkSync(big, path);
+
+    assert.deepEqual(readSettings(path), DEFAULT_SETTINGS, "a file above the maximum is never parsed");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("settings in a directory another account owns are never read", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tts-settings-foreign-read-"));
+  const path = join(directory, "settings.json");
+
+  try {
+    writeSettings(path, { ...DEFAULT_SETTINGS, backend: "system" });
+
+    assert.equal(readSettings(path).backend, "system", "a private directory is read normally");
+    assert.deepEqual(
+      readSettings(path, { uid: userInfo().uid + 1 }),
+      DEFAULT_SETTINGS,
+      "another account's entry yields the defaults without being read",
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("the TTS home follows the isolated override first", () => {

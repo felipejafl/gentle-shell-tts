@@ -29,7 +29,7 @@ import { resolveLanguage } from "./language.ts";
 import { SpeechPlayer, type ChildHandle, type PlayerState, type Track } from "./player.ts";
 import { splitSentences, toSpeakable } from "./sanitize.ts";
 import type { TtsSettings } from "./settings.ts";
-import { defaultVoiceFor, findVoice, type VoiceEntry } from "./voice-catalog.ts";
+import { defaultVoiceFor, bestCatalogVoice, findVoice, type VoiceEntry } from "./voice-catalog.ts";
 import { PiperWorker } from "./worker.ts";
 
 export type SpeakOutcome = {
@@ -38,6 +38,13 @@ export type SpeakOutcome = {
   sentences: number;
   language: string;
   voice: string;
+};
+
+/** The voice a text would be read with, and why a detected language was replaced. */
+export type VoicePlan = {
+  language: string;
+  voice: VoiceEntry | null;
+  note?: string;
 };
 
 export type ControllerDeps = {
@@ -242,9 +249,25 @@ export class TtsController {
   }
 
   /** Resolve the voice that would read this text, without installing anything. */
-  planVoice(text: string, settings: TtsSettings): { language: string; voice: VoiceEntry | null } {
+  planVoice(text: string, settings: TtsSettings): VoicePlan {
     const language = resolveLanguage(text, settings);
-    return { language, voice: defaultVoiceFor(language, settings.voices) };
+    const voice = defaultVoiceFor(language, settings.voices);
+    // A pinned language and the system voice are never replaced: both can read
+    // any language, and only the catalog decides what the neural one can.
+    if (voice !== null || settings.language !== "auto" || settings.backend === "system") {
+      return { language, voice };
+    }
+
+    // Detection can name a language the catalog cannot read (pt, fr, de, it).
+    // Asking to install a voice that does not exist never produces audio, so
+    // read with a language that has one and say so instead.
+    const fallback = defaultVoiceFor(settings.fallbackLanguage, settings.voices) ?? bestCatalogVoice();
+    if (fallback === null) return { language, voice };
+    return {
+      language: fallback.language,
+      voice: fallback,
+      note: `no ${language} voice in the catalog, read in ${fallback.language}`,
+    };
   }
 
   /** Readiness report used by the status command and before speaking. */
@@ -321,7 +344,7 @@ export class TtsController {
       return { ok: false, message: "Nothing to read in the last answer.", sentences: 0, language: "", voice: "" };
     }
 
-    const { language, voice } = this.planVoice(spoken, settings);
+    const { language, voice, note: voiceNote } = this.planVoice(spoken, settings);
 
     if (settings.backend === "system") {
       return this.speakWithSystemVoice(run, spoken, language);
@@ -423,9 +446,10 @@ export class TtsController {
         };
       }
       if (this.disposed) return this.closedOutcome(language, voice.id);
+      const notes = [voiceNote, plan.note].filter((note): note is string => note !== undefined);
       return {
         ok: true,
-        message: `Read ${result.played} sentence(s) with ${voice.id}${plan.note !== undefined ? ` (${plan.note})` : ""}.`,
+        message: `Read ${result.played} sentence(s) with ${voice.id}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}.`,
         sentences: result.played,
         language,
         voice: voice.id,

@@ -24,6 +24,8 @@ export type RunResult = {
   code: number;
   stdout: string;
   stderr: string;
+  /** Set when the process was killed by a signal instead of exiting. */
+  signal?: string | null;
 };
 
 export type RunFn = (
@@ -76,8 +78,8 @@ export const runCommand: RunFn = (command, args, options = {}) =>
     });
 
     child.once("error", reject);
-    child.once("exit", (code) => {
-      resolve({ code: code ?? 1, stdout, stderr });
+    child.once("exit", (code, signal) => {
+      resolve({ code: code ?? 1, stdout, stderr, signal });
     });
   });
 
@@ -179,13 +181,26 @@ function runVenvExecutable(
   return run(executable, args, options);
 }
 
+/**
+ * What the virtual environment probe found.
+ *
+ * `broken` is a real, repairable state: the interpreter cannot run or has no
+ * pip. `failed` means the probe itself did not run (a spawn error, an
+ * OOM-killed child), which says nothing about the environment it probed.
+ */
+type VenvProbe = "usable" | "broken" | "failed";
+
 /** True when the virtual environment really works: it runs and pip is importable. */
-async function isVenvUsable(paths: TtsPaths, run: RunFn, stat: StatFn): Promise<boolean> {
-  if (stat(paths.venvPython) === null) return false;
+async function probeVenv(paths: TtsPaths, run: RunFn, stat: StatFn): Promise<VenvProbe> {
+  if (stat(paths.venvPython) === null) return "broken";
   assertTrustedExecutable(paths, paths.venvPython, "an interpreter", stat);
-  return run(paths.venvPython, ["-I", "-c", "import pip"], { cwd: paths.home })
-    .then((result) => result.code === 0)
-    .catch(() => false);
+  try {
+    const result = await run(paths.venvPython, ["-I", "-c", "import pip"], { cwd: paths.home });
+    if (result.signal != null) return "failed";
+    return result.code === 0 ? "usable" : "broken";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Drop `<tts home>/venv`, the only directory this can ever remove. */
@@ -210,13 +225,22 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
 
   // A `python3 -m venv` that failed halfway (no python3-venv, a full disk) leaves
   // an interpreter that later runs mistake for installed and then fail at pip for
-  // ever: remove it and say why, so the next attempt recreates it.
-  if (existsSync(deps.paths.venvPython) && !(await isVenvUsable(deps.paths, run, stat))) {
+  // ever: remove it and say why, so the next attempt recreates it. A probe that
+  // could not run proves nothing, so it never deletes a working environment.
+  if (existsSync(deps.paths.venvPython)) {
     const venvDir = join(deps.paths.home, "venv");
-    removeVenv(deps.paths);
-    throw new Error(
-      `the Python environment in ${venvDir} is not usable (its interpreter or pip is broken); it was removed, run the install again`,
-    );
+    const probe = await probeVenv(deps.paths, run, stat);
+    if (probe === "broken") {
+      removeVenv(deps.paths);
+      throw new Error(
+        `the Python environment in ${venvDir} is not usable (its interpreter or pip is broken); it was removed, run the install again`,
+      );
+    }
+    if (probe === "failed") {
+      throw new Error(
+        `could not check the Python environment in ${venvDir}: the probe did not run; nothing was removed, run the install again`,
+      );
+    }
   }
 
   if (!existsSync(deps.paths.venvPython)) {
@@ -447,7 +471,15 @@ export async function ensureReady(
   deps: InstallDeps,
   voice: VoiceEntry,
 ): Promise<{ runtimeInstalled: boolean; voiceInstalledNow: boolean }> {
-  const runtimeInstalled = await isRuntimeInstalled(deps.paths, deps.run ?? runCommand, deps.stat ?? statReal);
+  const run = deps.run ?? runCommand;
+  const stat = deps.stat ?? statReal;
+  const piperVersion = deps.piperVersion ?? PIPER_VERSION;
+  // The import probe proves `piper` loads, not which version is installed: an
+  // older, importable runtime would be reported ready and never reach the
+  // version check inside the installer, so the marker's pinned version decides.
+  const marker = readInstallMarker(deps.paths);
+  const runtimeInstalled =
+    marker?.piperVersion === piperVersion && (await isRuntimeInstalled(deps.paths, run, stat));
   if (!runtimeInstalled) await installRuntime(deps);
   const voiceInstalledNow = await installVoice(deps, voice);
   return { runtimeInstalled, voiceInstalledNow };

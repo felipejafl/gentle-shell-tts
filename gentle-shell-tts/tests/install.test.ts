@@ -6,7 +6,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 
-import { readInstallMarker, installRuntime, installVoice, isRuntimeInstalled, type RunFn } from "../lib/install.ts";
+import { ensureReady, INSTALL_MARKER_SCHEMA, installRuntime, installVoice, isRuntimeInstalled, PIPER_VERSION, readInstallMarker, type RunFn } from "../lib/install.ts";
 import { ttsPaths, voiceConfigPath, voiceModelPath, type TtsPaths } from "../lib/home.ts";
 import type { VoiceEntry } from "../lib/voice-catalog.ts";
 
@@ -366,6 +366,59 @@ test("a working venv is reused instead of being recreated", async () => {
 
     assert.equal(calls.some((call) => call.join(" ").includes("-m venv")), false, "a usable environment is not recreated");
     assert.equal(existsSync(paths.venvPython), true, "the working interpreter stays");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/** A venv that runs, a marker recording `piperVersion`, and one installed voice. */
+function readyRuntime(paths: TtsPaths, voice: VoiceEntry, piperVersion: string): void {
+  writeFileSync(join(privateVenv(paths), "python"), "#!/bin/sh\n", { mode: 0o755 });
+  mkdirSync(paths.voices, { recursive: true });
+  writeFileSync(voiceModelPath(paths.voices, voice.id), Buffer.alloc(voice.modelBytes));
+  writeFileSync(voiceConfigPath(paths.voices, voice.id), CONFIG_BODY);
+  writeFileSync(
+    paths.installMarker,
+    JSON.stringify({ schema: INSTALL_MARKER_SCHEMA, piperVersion, installedAt: "2024-01-01T00:00:00.000Z", voices: {} }),
+  );
+}
+
+test("an importable runtime with an outdated marker is installed again", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    const voice = entry();
+    readyRuntime(paths, voice, "0.0.1");
+    const { calls, run } = recordingRun();
+    const pipSteps = () => calls.filter((call) => call.join(" ").includes("-m pip install"));
+
+    await ensureReady({ paths, run }, voice);
+    assert.equal(pipSteps().length, 1, "an outdated pinned version must not be accepted as ready");
+
+    await ensureReady({ paths, run }, voice);
+    assert.equal(pipSteps().length, 1, "a pinned marker plus an importable runtime skips the install");
+    assert.equal(readInstallMarker(paths)?.piperVersion, PIPER_VERSION);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a probe that fails to execute leaves the virtual environment in place", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    writeFileSync(join(privateVenv(paths), "python"), "#!/bin/sh\n", { mode: 0o755 });
+    const transient: RunFn[] = [
+      async () => {
+        throw new Error("spawn EAGAIN");
+      },
+      async () => ({ code: 1, stdout: "", stderr: "", signal: "SIGKILL" }),
+    ];
+
+    for (const run of transient) {
+      await assert.rejects(installRuntime({ paths, run }), /could not check .*nothing was removed/);
+      assert.equal(existsSync(paths.venvPython), true, "a transient probe failure must not delete the runtime");
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

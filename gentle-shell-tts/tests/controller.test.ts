@@ -380,6 +380,44 @@ test("voice planning follows the detected language without side effects", async 
   }
 });
 
+test("a detected language with no catalog voice reads with a supported one", async () => {
+  const { directory, controller } = fixture();
+  const portuguese = "Não sei se isso está certo para você, mas eu não quero que ele venha aqui com isso.";
+
+  try {
+    const outcome = await controller.speak(portuguese, settings);
+
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.equal(outcome.language, "es", "the configured fallback language reads the answer");
+    assert.equal(outcome.voice, "es_MX-claude-high");
+    assert.match(outcome.message, /no pt voice/);
+    assert.match(outcome.message, /read in es/);
+
+    const unsupportedFallback = await controller.speak(portuguese, { ...settings, fallbackLanguage: "ja" });
+    assert.equal(unsupportedFallback.voice, "es_MX-claude-high", "the catalog default reads when the fallback has no voice");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("an explicitly pinned language is never substituted", async () => {
+  const { directory, controller } = fixture();
+  const pinned: TtsSettings = { ...settings, language: "en" };
+
+  try {
+    const outcome = await controller.speak("Não sei se isso está certo para você, mas eu não quero que ele venha aqui com isso.", pinned);
+
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.equal(outcome.language, "en");
+    assert.equal(outcome.voice, "en_US-lessac-medium");
+    assert.doesNotMatch(outcome.message, /read in/);
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 /** A worker child that never answers, so a speak waits on a pull forever. */
 const silentChild = () =>
   Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: { write: () => true }, kill: () => true }) as never;
