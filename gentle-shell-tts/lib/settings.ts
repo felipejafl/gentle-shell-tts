@@ -5,10 +5,10 @@
  * `schema` field, a tolerant parser that never throws on malformed input, and
  * an atomic write with owner-only permissions.
  */
-import { closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { currentUid, isPrivateDirectory, isPrivateFile, statReal, type StatFn } from "./trust.ts";
+import { currentUid, isPrivateDirectory, isPrivateFile, readBoundedFile, statReal, type StatFn } from "./trust.ts";
 
 export const TTS_SETTINGS_SCHEMA = "gentle-shell-tts.settings/v1";
 
@@ -105,19 +105,6 @@ export type ReadSettingsDeps = {
   uid?: number;
 };
 
-/** Read at most `MAX_SETTINGS_BYTES`, so a device or a huge file is never consumed. */
-function readBounded(path: string): string {
-  const buffer = Buffer.alloc(MAX_SETTINGS_BYTES + 1);
-  const descriptor = openSync(path, "r");
-  try {
-    const bytes = readSync(descriptor, buffer, 0, buffer.length, 0);
-    if (bytes > MAX_SETTINGS_BYTES) throw new Error(`${path} is larger than ${MAX_SETTINGS_BYTES} bytes`);
-    return buffer.toString("utf8", 0, bytes);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
 /**
  * Read settings; a missing, untrusted, oversized or malformed file yields the
  * defaults. The directory must be private before anything is looked at: a
@@ -130,7 +117,7 @@ export function readSettings(path: string, deps: ReadSettingsDeps = {}): TtsSett
     if (!isPrivateDirectory(dirname(path), uid, stat) || !isPrivateFile(path, uid, stat)) {
       return { ...DEFAULT_SETTINGS };
     }
-    return parseSettings(JSON.parse(readBounded(path)));
+    return parseSettings(JSON.parse(readBoundedFile(path, MAX_SETTINGS_BYTES)));
   } catch {
     return { ...DEFAULT_SETTINGS };
   }

@@ -119,28 +119,19 @@ export function locateOnPath(command: string, env: NodeJS.ProcessEnv = process.e
 }
 
 /**
- * Build the playback plan: player, environment and any note worth showing.
- * Returns null when the platform has no supported player.
+ * The environment a text-capable player inherits: on Linux, only a runtime
+ * directory that passed the trust check survives, and the note says why when it
+ * does not. Shared by the neural and the system voice, so neither can hand a
+ * planted socket to a player.
  */
-export function resolveAudioPlan(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-  locate: (command: string) => string | null = (command) => locateOnPath(command, env),
+export function trustedPlaybackEnv(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
   stat: StatFn = statReal,
   uid: number = currentUid(),
-): AudioPlan | null {
-  const player = pickPlayer(platform, locate);
-  if (player === null) return null;
-
+): { env: NodeJS.ProcessEnv; note?: string } {
   const nextEnv: NodeJS.ProcessEnv = { ...env };
-
-  if (platform === "darwin") {
-    return { player, env: nextEnv };
-  }
-
-  if (platform !== "linux") {
-    return { player, env: nextEnv, note: `unsupported platform: ${platform}` };
-  }
+  if (platform !== "linux") return { env: nextEnv };
 
   const runtimeDir = resolveRuntimeDir(nextEnv, uid, stat);
   if (runtimeDir === null) {
@@ -150,7 +141,6 @@ export function resolveAudioPlan(
     const rejected = nextEnv.XDG_RUNTIME_DIR;
     delete nextEnv.XDG_RUNTIME_DIR;
     return {
-      player,
       env: nextEnv,
       note:
         rejected === undefined
@@ -165,7 +155,31 @@ export function resolveAudioPlan(
       : `XDG_RUNTIME_DIR set to ${runtimeDir} for audio playback`;
   nextEnv.XDG_RUNTIME_DIR = runtimeDir;
 
-  return { player, env: nextEnv, note };
+  return note === undefined ? { env: nextEnv } : { env: nextEnv, note };
+}
+
+/**
+ * Build the playback plan: player, environment and any note worth showing.
+ * Returns null when the platform has no supported player.
+ */
+export function resolveAudioPlan(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  locate: (command: string) => string | null = (command) => locateOnPath(command, env),
+  stat: StatFn = statReal,
+  uid: number = currentUid(),
+): AudioPlan | null {
+  const player = pickPlayer(platform, locate);
+  if (player === null) return null;
+
+  if (platform !== "linux" && platform !== "darwin") {
+    return { player, env: { ...env }, note: `unsupported platform: ${platform}` };
+  }
+
+  const playback = trustedPlaybackEnv(env, platform, stat, uid);
+  return playback.note === undefined
+    ? { player, env: playback.env }
+    : { player, env: playback.env, note: playback.note };
 }
 
 /** Full argv for playing one WAV file. */

@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { resolveAudioPlan, type AudioPlan } from "./audio.ts";
+import { resolveAudioPlan, trustedPlaybackEnv, type AudioPlan } from "./audio.ts";
 import type { TtsPaths } from "./home.ts";
 import { voiceModelPath } from "./home.ts";
 import { isRuntimeInstalled, isVoiceInstalled, type RunFn, runCommand } from "./install.ts";
@@ -29,6 +29,7 @@ import { resolveLanguage } from "./language.ts";
 import { SpeechPlayer, type ChildHandle, type PlayerState, type Track } from "./player.ts";
 import { splitSentences, toSpeakable } from "./sanitize.ts";
 import type { TtsSettings } from "./settings.ts";
+import { statReal, type StatFn } from "./trust.ts";
 import { defaultVoiceFor, bestCatalogVoice, findVoice, type VoiceEntry } from "./voice-catalog.ts";
 import { PiperWorker } from "./worker.ts";
 
@@ -130,7 +131,17 @@ function playerKey(plan: AudioPlan): string {
   ]);
 }
 
-export function systemPlayerPlan(language: string, platform: NodeJS.Platform): AudioPlan | null {
+/**
+ * The plan the OS voice runs with. It obeys the same trust rule as the neural
+ * one: an `XDG_RUNTIME_DIR` that failed the check is dropped, with the note that
+ * says why, so a planted runtime socket can never receive the spoken answer.
+ */
+export function systemPlayerPlan(
+  language: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
+  stat: StatFn = statReal,
+): AudioPlan | null {
   if (platform === "darwin") {
     return {
       player: {
@@ -139,10 +150,14 @@ export function systemPlayerPlan(language: string, platform: NodeJS.Platform): A
         signalControl: true,
         textDelivery: { kind: "file", flag: "-f" },
       },
-      env: { ...process.env },
+      env: { ...env },
     };
   }
   if (platform === "linux") {
+    const playback = trustedPlaybackEnv(env, platform, stat);
+    const notes = ["system voice: pause is unavailable, only stop", playback.note].filter(
+      (note): note is string => note !== undefined,
+    );
     return {
       player: {
         command: "spd-say",
@@ -150,8 +165,8 @@ export function systemPlayerPlan(language: string, platform: NodeJS.Platform): A
         signalControl: false,
         textDelivery: { kind: "stdin" },
       },
-      env: { ...process.env },
-      note: "system voice: pause is unavailable, only stop",
+      env: playback.env,
+      note: notes.join("; "),
     };
   }
   return null;
@@ -291,7 +306,7 @@ export class TtsController {
     // Report the plan the selected backend really uses, not the neural default.
     const plan =
       settings.backend === "system"
-        ? systemPlayerPlan(language, this.platform)
+        ? systemPlayerPlan(language, this.platform, this.env)
         : this.resolvePlan();
 
     return { runtime, voiceInstalled, voice, language, plan };
@@ -555,7 +570,7 @@ export class TtsController {
 
   /** Fallback: the operating system voice, one process for the whole text. */
   private async speakWithSystemVoice(run: SpeakRun, spoken: string, language: string): Promise<SpeakOutcome> {
-    const plan = systemPlayerPlan(language, this.platform);
+    const plan = systemPlayerPlan(language, this.platform, this.env);
     if (plan === null) {
       return { ok: false, message: `No system voice backend for platform ${this.platform}.`, sentences: 0, language, voice: "system" };
     }

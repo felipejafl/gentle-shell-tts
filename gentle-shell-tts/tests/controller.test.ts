@@ -2,12 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import type { AudioPlan } from "../lib/audio.ts";
-import { TtsController } from "../lib/controller.ts";
+import { systemPlayerPlan, TtsController } from "../lib/controller.ts";
 import { ttsPaths, type TtsPaths } from "../lib/home.ts";
 import type { ChildHandle } from "../lib/player.ts";
 import { splitSentences, toSpeakable } from "../lib/sanitize.ts";
@@ -101,6 +101,8 @@ function fixture(
     tempDir?: () => string;
     resolvePlan?: () => AudioPlan | null;
     inspectSpawn?: (args: string[]) => void;
+    /** The environment the controller was given, instead of `process.env`. */
+    env?: NodeJS.ProcessEnv;
   } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "tts-controller-"));
@@ -118,6 +120,7 @@ function fixture(
     platform: options.platform ?? "linux",
     ...workerDeps,
     ...(options.tempDir === undefined ? {} : { tempDir: options.tempDir }),
+    ...(options.env === undefined ? {} : { env: options.env }),
     runtimeInstalled: typeof probe === "function" ? probe : async () => probe !== false,
     voiceInstalled: () => options.voiceInstalled !== false,
     resolvePlan: options.resolvePlan ?? (() => plan),
@@ -212,6 +215,46 @@ test("the system backend uses the platform voice", async () => {
     controller.dispose();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+/** Fake `lstat` for the runtime-directory trust rules. */
+function runtimeStat(runtimeDir: string, uid: number) {
+  return (path: string) => {
+    if (path === runtimeDir) return { uid, mode: 0o700, isDirectory: () => true, isSocket: () => false };
+    if (path === join(runtimeDir, "pipewire-0")) return { uid, mode: 0o600, isDirectory: () => false, isSocket: () => true };
+    return null;
+  };
+}
+
+test("the system voice uses the controller's environment and the runtime-directory trust rule", async () => {
+  const planted = "/tmp/gentle-tts-planted";
+  const { directory, spawned, controller } = fixture({
+    env: { GENTLE_TTS_TEST_MARK: "injected", XDG_RUNTIME_DIR: planted },
+  });
+
+  try {
+    const outcome = await controller.speak("Hola.", { ...settings, backend: "system" });
+    assert.equal(outcome.ok, true, outcome.message);
+    const env = spawned[0]?.env ?? {};
+    assert.equal(env.GENTLE_TTS_TEST_MARK, "injected", "the injected environment must reach the player");
+    assert.equal("PATH" in env, false, "the ambient process.env must not");
+    assert.notEqual(env.XDG_RUNTIME_DIR, planted, "an untrusted runtime directory must never reach the player");
+
+    const report = await controller.readiness({ ...settings, backend: "system" }, "Hola.");
+    assert.notEqual(report.plan?.env.XDG_RUNTIME_DIR, planted, "status reports the same sanitized plan");
+  } finally {
+    controller.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+
+  const dropped = systemPlayerPlan("es", "linux", { XDG_RUNTIME_DIR: planted }, () => null);
+  assert.equal("XDG_RUNTIME_DIR" in (dropped?.env ?? {}), false, "an untrusted runtime directory is dropped");
+  assert.match(dropped?.note ?? "", /ignoring XDG_RUNTIME_DIR/, "the drop is explained");
+
+  const uid = userInfo().uid;
+  const trusted = systemPlayerPlan("es", "linux", { XDG_RUNTIME_DIR: "/run/tts-test" }, runtimeStat("/run/tts-test", uid));
+  assert.equal(trusted?.env.XDG_RUNTIME_DIR, "/run/tts-test", "a trusted runtime directory is kept");
+  assert.match(trusted?.note ?? "", /pause is unavailable/, "the system-voice note is kept");
 });
 
 test("the system backend keeps the answer text out of argv", async () => {

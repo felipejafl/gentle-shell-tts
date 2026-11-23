@@ -6,7 +6,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 
-import { ensureReady, INSTALL_MARKER_SCHEMA, installRuntime, installVoice, isRuntimeInstalled, PIPER_VERSION, readInstallMarker, type RunFn } from "../lib/install.ts";
+import { ensureReady, INSTALL_MARKER_SCHEMA, installRuntime, installVoice, isRuntimeInstalled, MAX_MARKER_BYTES, PIPER_VERSION, readInstallMarker, type RunFn } from "../lib/install.ts";
 import { ttsPaths, voiceConfigPath, voiceModelPath, type TtsPaths } from "../lib/home.ts";
 import type { VoiceEntry } from "../lib/voice-catalog.ts";
 
@@ -419,6 +419,90 @@ test("a probe that fails to execute leaves the virtual environment in place", as
       await assert.rejects(installRuntime({ paths, run }), /could not check .*nothing was removed/);
       assert.equal(existsSync(paths.venvPython), true, "a transient probe failure must not delete the runtime");
     }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/* --------------------------------------------------- a private home (R4-001) */
+
+test("the TTS home is created private, an owned shared one is tightened, a foreign one is refused", async () => {
+  const { directory, paths } = scratch();
+  const home = join(directory, "home");
+  const homePaths = ttsPaths(home, paths.workerScript);
+  const uid = userInfo().uid;
+  const previousUmask = process.umask(0o002);
+
+  try {
+    const first = recordingRun();
+    await installRuntime({ paths: homePaths, run: first.run });
+    assert.equal(statSync(home).mode & 0o777, 0o700, "a permissive umask must not leave the new home group writable");
+    assert.equal(first.calls.some((call) => call.join(" ").includes("-m pip install")), true, "the install proceeds");
+
+    chmodSync(home, 0o775);
+    await installRuntime({ paths: homePaths, run: recordingRun().run });
+    assert.equal(statSync(home).mode & 0o777, 0o700, "an owned home left shared by the umask is tightened");
+
+    chmodSync(home, 0o775);
+    const foreign = fakeStat({ ...trustedLayout(homePaths, uid), [home]: { uid: uid + 1, mode: 0o775, kind: "dir" } });
+    const refused = recordingRun();
+    await assert.rejects(
+      installRuntime({ paths: homePaths, run: refused.run, stat: foreign }),
+      /refusing to install into an untrusted directory/,
+    );
+    assert.equal(statSync(home).mode & 0o777, 0o775, "another account's directory is never modified");
+    assert.deepEqual(refused.calls, [], "nothing runs under an untrusted home");
+  } finally {
+    process.umask(previousUmask);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------ a trusted, bounded marker */
+
+test("the install marker is read only from a private home and only up to a bound", () => {
+  const { directory, paths } = scratch();
+  const uid = userInfo().uid;
+  const marker = { schema: INSTALL_MARKER_SCHEMA, piperVersion: PIPER_VERSION, installedAt: "2024-01-01T00:00:00.000Z", voices: {} };
+
+  try {
+    writeFileSync(paths.installMarker, JSON.stringify(marker), { mode: 0o600 });
+    assert.equal(readInstallMarker(paths)?.piperVersion, PIPER_VERSION, "a normal marker round-trips");
+
+    const shared = fakeStat({
+      [paths.home]: { uid, mode: 0o777, kind: "dir" },
+      [paths.installMarker]: { uid, mode: 0o600, kind: "file" },
+    });
+    assert.equal(readInstallMarker(paths, { stat: shared }), null, "a marker in a non-private home is never read");
+
+    writeFileSync(paths.installMarker, JSON.stringify({ ...marker, pad: "x".repeat(MAX_MARKER_BYTES) }));
+    assert.equal(readInstallMarker(paths), null, "an oversized marker is refused instead of being consumed");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/* --------------------------------------- an unimportable runtime (R4-002) */
+
+test("a runtime whose post-install import check fails is removed for the next attempt", async () => {
+  const { directory, paths } = scratch();
+
+  try {
+    writeFileSync(join(privateVenv(paths), "python"), "#!/bin/sh\n", { mode: 0o755 });
+    const broken: RunFn = async (_command, args) => {
+      const check = args.join(" ") === "-I -c import piper, onnxruntime";
+      return { code: check ? 1 : 0, stdout: "", stderr: check ? "ModuleNotFoundError: piper" : "" };
+    };
+
+    await assert.rejects(
+      installRuntime({ paths, run: broken }),
+      /is not importable in .*it was removed, run the install again/,
+    );
+    assert.equal(existsSync(join(paths.home, "venv")), false, "an environment that cannot import must not stay");
+
+    writeFileSync(join(privateVenv(paths), "python"), "#!/bin/sh\n", { mode: 0o755 });
+    await installRuntime({ paths, run: recordingRun().run });
+    assert.equal(existsSync(paths.venvPython), true, "a successful install keeps its environment");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -8,17 +8,20 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from "node:fs";
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from "node:fs";
 import { dirname, join } from "node:path";
 import { finished, pipeline } from "node:stream/promises";
 
 import type { TtsPaths } from "./home.ts";
 import { voiceConfigPath, voiceModelPath } from "./home.ts";
-import { currentUid, isPrivateDirectory, isPrivateFile, statReal, type StatFn } from "./trust.ts";
+import { currentUid, isPrivateDirectory, isPrivateFile, readBoundedFile, statReal, type StatFn } from "./trust.ts";
 import type { VoiceEntry } from "./voice-catalog.ts";
 
 export const INSTALL_MARKER_SCHEMA = "gentle-shell-tts.install/v1";
 export const PIPER_VERSION = "1.8.0";
+
+/** Largest install marker accepted; a real one is a few kilobytes. */
+export const MAX_MARKER_BYTES = 64 * 1024;
 
 export type RunResult = {
   code: number;
@@ -55,6 +58,12 @@ export type InstallMarker = {
   voices: Record<string, { modelSha256: string; modelBytes: number }>;
 };
 
+/** Injected so a test can read a marker as another account without a real one. */
+export type ReadMarkerDeps = {
+  stat?: StatFn;
+  uid?: number;
+};
+
 /** Run one command, streaming stdout and stderr lines to `onLine`. */
 export const runCommand: RunFn = (command, args, options = {}) =>
   new Promise<RunResult>((resolve, reject) => {
@@ -83,9 +92,17 @@ export const runCommand: RunFn = (command, args, options = {}) =>
     });
   });
 
-export function readInstallMarker(paths: TtsPaths): InstallMarker | null {
+export function readInstallMarker(paths: TtsPaths, deps: ReadMarkerDeps = {}): InstallMarker | null {
+  const stat = deps.stat ?? statReal;
+  const uid = deps.uid ?? currentUid();
   try {
-    const parsed = JSON.parse(readFileSync(paths.installMarker, "utf8")) as InstallMarker;
+    // The same treatment settings get: a shared home would let another account
+    // point the path at a file of its own, so nothing is read before the check,
+    // and never more than a real marker could weigh.
+    if (!isPrivateDirectory(paths.home, uid, stat) || !isPrivateFile(paths.installMarker, uid, stat)) {
+      return null;
+    }
+    const parsed = JSON.parse(readBoundedFile(paths.installMarker, MAX_MARKER_BYTES)) as InstallMarker;
     if (parsed.schema !== INSTALL_MARKER_SCHEMA || typeof parsed.piperVersion !== "string") return null;
     return { ...parsed, voices: parsed.voices ?? {} };
   } catch {
@@ -208,6 +225,25 @@ function removeVenv(paths: TtsPaths): void {
   rmSync(join(paths.home, "venv"), { recursive: true, force: true });
 }
 
+/**
+ * Create the TTS home private and keep it that way.
+ *
+ * `mkdir` obeys the umask, so a common 002 leaves a new home at 0775 and every
+ * later install would refuse it. This is the extension's own data directory, so
+ * one our user owns is tightened instead; only another account's is refused.
+ */
+function prepareHome(paths: TtsPaths, stat: StatFn): void {
+  const uid = currentUid();
+  const refused = `refusing to install into an untrusted directory: ${paths.home} is not private and owned by this user`;
+  mkdirSync(paths.home, { recursive: true, mode: 0o700 });
+
+  const facts = stat(paths.home);
+  // A link is somebody else's directory, and a chmod would follow it.
+  if (facts === null || !facts.isDirectory() || facts.uid !== uid) throw new Error(refused);
+  if (!isPrivateDirectory(paths.home, uid, stat)) chmodSync(paths.home, 0o700);
+  if (!isPrivateDirectory(paths.home, uid, stat)) throw new Error(refused);
+}
+
 /** Create the virtual environment and install the pinned Piper version. */
 export async function installRuntime(deps: InstallDeps): Promise<void> {
   const run = deps.run ?? runCommand;
@@ -216,12 +252,7 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
   const piperVersion = deps.piperVersion ?? PIPER_VERSION;
   const python = deps.pythonCommand ?? "python3";
 
-  mkdirSync(deps.paths.home, { recursive: true });
-  if (!isPrivateDirectory(deps.paths.home, currentUid(), stat)) {
-    throw new Error(
-      `refusing to install into an untrusted directory: ${deps.paths.home} is not private and owned by this user`,
-    );
-  }
+  prepareHome(deps.paths, stat);
 
   // A `python3 -m venv` that failed halfway (no python3-venv, a full disk) leaves
   // an interpreter that later runs mistake for installed and then fail at pip for
@@ -257,7 +288,7 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
     }
   }
 
-  const marker = readInstallMarker(deps.paths);
+  const marker = readInstallMarker(deps.paths, { stat });
   if (marker?.piperVersion === piperVersion && (await isRuntimeInstalled(deps.paths, run, stat))) {
     progress(`Piper ${piperVersion} already installed`);
     return;
@@ -304,7 +335,13 @@ export async function installRuntime(deps: InstallDeps): Promise<void> {
     { cwd: deps.paths.home },
   );
   if (check.code !== 0) {
-    throw new Error(`installed piper is not importable: ${check.stderr.trim()}`);
+    // pip exited 0 but the package does not import: keeping the environment
+    // would make every later install see pip as satisfied and repeat this
+    // failure for ever, so drop it and let the next attempt start clean.
+    removeVenv(deps.paths);
+    throw new Error(
+      `installed piper is not importable in ${join(deps.paths.home, "venv")}: it was removed, run the install again. ${check.stderr.trim()}`,
+    );
   }
 
   writeJsonAtomically(deps.paths.installMarker, {
@@ -454,7 +491,7 @@ export async function installVoice(deps: InstallDeps, voice: VoiceEntry): Promis
     throw error;
   }
 
-  const marker = readInstallMarker(deps.paths) ?? {
+  const marker = readInstallMarker(deps.paths, { stat: deps.stat ?? statReal }) ?? {
     schema: INSTALL_MARKER_SCHEMA,
     piperVersion: PIPER_VERSION,
     installedAt: new Date().toISOString(),
@@ -477,7 +514,7 @@ export async function ensureReady(
   // The import probe proves `piper` loads, not which version is installed: an
   // older, importable runtime would be reported ready and never reach the
   // version check inside the installer, so the marker's pinned version decides.
-  const marker = readInstallMarker(deps.paths);
+  const marker = readInstallMarker(deps.paths, { stat });
   const runtimeInstalled =
     marker?.piperVersion === piperVersion && (await isRuntimeInstalled(deps.paths, run, stat));
   if (!runtimeInstalled) await installRuntime(deps);

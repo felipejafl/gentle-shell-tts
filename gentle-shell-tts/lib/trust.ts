@@ -12,7 +12,7 @@
  * to root. Following the link refuses every real virtualenv; judging the entry
  * refuses exactly what a local attacker could plant.
  */
-import { lstatSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { userInfo } from "node:os";
 
 /** The filesystem facts an ownership check needs, as `lstat` reports them. */
@@ -85,4 +85,24 @@ export function isPrivateFile(path: string, uid: number, stat: StatFn): boolean 
   if (facts === null || facts.isDirectory()) return false;
   if (facts.uid !== uid) return false;
   return !writableByOthers(facts);
+}
+
+/**
+ * Read at most `maxBytes` from a regular file.
+ *
+ * The open never blocks and the descriptor must be a regular file, so a FIFO or
+ * a device planted at the path cannot stall the caller, and anything larger than
+ * the bound throws instead of being consumed.
+ */
+export function readBoundedFile(path: string, maxBytes: number): string {
+  const descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(descriptor).isFile()) throw new Error(`${path} is not a regular file`);
+    const buffer = Buffer.alloc(maxBytes + 1);
+    const bytes = readSync(descriptor, buffer, 0, buffer.length, 0);
+    if (bytes > maxBytes) throw new Error(`${path} is larger than ${maxBytes} bytes`);
+    return buffer.toString("utf8", 0, bytes);
+  } finally {
+    closeSync(descriptor);
+  }
 }
