@@ -29,13 +29,27 @@ The Python environment and the voice model are downloaded by the `install`
 subcommand into the TTS home (about 50 MB of Python packages plus 28–77 MB per
 voice). No `pip install` is run against the system Python.
 
+## Install
+
+The repository root *is* the Pi package: `package.json` declares
+`"pi": { "extensions": ["./extensions"] }`, so both routes load the same code.
+
+```sh
+# Permanent: Pi clones it, reconciles it on every start and runs /reload
+pi install git:github.com/felipejafl/gentle-shell-tts
+
+# One invocation from a local checkout: nothing is written to settings
+pi -e /absolute/path/to/gentle-shell-tts
+```
+
+`pi install` writes the declaration to `~/.pi/agent/settings.json`, or to
+`.pi/settings.json` with `--local`; `pi remove <source>` drops it again. The
+package is marked `private`, so it is not published to npm and has no Pi gallery
+entry: `git:` and local paths are the supported sources.
+
 ## Quick start
 
-1. Load the extension (a directory with a `package.json` manifest):
-
-   ```sh
-   pi -e /absolute/path/to/gentle-shell-tts
-   ```
+1. Load the extension, either way shown above.
 
 2. Run it once to see the menu:
 

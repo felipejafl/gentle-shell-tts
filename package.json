@@ -5,6 +5,22 @@
   "description": "Read Gentle Shell and Pi answers aloud on demand, offline, in the language of the text",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "tts",
+    "text-to-speech",
+    "piper",
+    "offline",
+    "gentle-shell"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/felipejafl/gentle-shell-tts.git"
+  },
+  "homepage": "https://github.com/felipejafl/gentle-shell-tts#readme",
+  "bugs": {
+    "url": "https://github.com/felipejafl/gentle-shell-tts/issues"
+  },
   "engines": {
     "node": ">=22.19.0"
   },
@@ -22,6 +38,7 @@
     "lib",
     "scripts/tts-worker.py",
     "docs",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ]
 }

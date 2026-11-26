@@ -77,13 +77,18 @@ extension or to run it from a checkout.
 
 ```sh
 pi install /absolute/path/to/gentle-shell-tts
+
+# or from the repository itself: Pi clones it and reconciles the checkout on start
+pi install git:github.com/felipejafl/gentle-shell-tts
 ```
 
 This adds the package declaration to the Pi settings file — `~/.pi/agent/settings.json`
 for a personal install, or `.pi/settings.json` with `--local` / `-l` — and loads it
-at every start. A local path is resolved in place, not copied. Nothing else changes
-on disk, and `pi remove /absolute/path/to/gentle-shell-tts` removes the declaration
-again.
+at every start. A local path is resolved in place, not copied; a `git:` source is
+cached under the Pi agent directory and reset to the configured branch or ref.
+Nothing else changes on disk, and `pi remove <source>` removes the declaration
+again. The repository root is the package, so a `git:` source needs no
+subdirectory: `package.json`, `extensions/` and `lib/` sit at its root.
 
 ### 3. Isolated Gentle Shell home
 

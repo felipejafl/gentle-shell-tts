@@ -9,7 +9,7 @@
  *
  * Run it with:
  *
- *   cd gentle-shell-tts && node --experimental-strip-types scripts/smoke.ts
+ *   cd /path/to/a/gentle-shell-tts/checkout && node --experimental-strip-types scripts/smoke.ts
  *
  * Audio plays through the machine speakers on purpose. Any failed assertion
  * exits non-zero with the reason.
