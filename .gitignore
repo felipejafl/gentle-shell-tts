@@ -3,9 +3,9 @@ node_modules/
 dist/
 build/
 
-# Local TTS data (voices, virtualenv) is never committed
-gentle-shell-tts/**/venv/
-gentle-shell-tts/**/voices/
+# Local TTS data (voices, virtualenv) is never committed, wherever the TTS home points
+venv/
+voices/
 *.onnx
 *.onnx.json
 *.wav
