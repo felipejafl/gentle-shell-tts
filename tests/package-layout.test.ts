@@ -29,9 +29,9 @@ type Manifest = {
 
 const manifest = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")) as Manifest;
 
-test("the root manifest is a Pi package that actually loads", () => {
+test("the root manifest declares the Pi package and its entry point", () => {
   assert.equal(manifest.name, "gentle-shell-tts");
-  assert.ok(manifest.keywords.includes("pi-package"), "the pi-package keyword is what makes the package discoverable");
+  assert.ok(manifest.keywords.includes("pi-package"), "the pi-package keyword must stay in the manifest");
   assert.ok(manifest.repository.url.length > 0);
   assert.ok(manifest.homepage.length > 0);
   assert.ok(manifest.bugs.url.length > 0);
@@ -42,6 +42,7 @@ test("the root manifest is a Pi package that actually loads", () => {
 
   const entry = resolve(extensionDirectory, "gentle-tts.ts");
   assert.ok(existsSync(entry), `missing extension entry: ${entry}`);
+  // Only the shape of the entry point is checked: importing it needs a Pi host.
   assert.match(readFileSync(entry, "utf8"), /^export default function /m, "Pi loads the default export");
 });
 
@@ -60,8 +61,14 @@ test("every published path exists and the changelog matches the version", () => 
 
 test("the package lives at the repository root, not in a nested directory", () => {
   // A git source is cloned and read from its root, so a nested package silently
-  // stops being installable through `pi install git:...`.
-  assert.equal(existsSync(resolve(root, "gentle-shell-tts")), false);
+  // stops being installable through `pi install git:...`. Only a nested manifest
+  // is a regression: an unrelated directory with the same name is not.
+  assert.equal(
+    existsSync(resolve(root, "gentle-shell-tts", "package.json")),
+    false,
+    "a nested package.json is not installable from a git source",
+  );
+  assert.ok(existsSync(resolve(root, "package.json")));
   assert.ok(existsSync(resolve(root, "lib", "controller.ts")));
   assert.ok(existsSync(resolve(root, "scripts", "tts-worker.py")));
 });
